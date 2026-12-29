@@ -124,12 +124,12 @@ __global__ void computeRange(const DATA_TYPE* __restrict__ data, unsigned int le
  */
 __global__ void assignElementsToBuckets(const DATA_TYPE* __restrict__ data, unsigned int length, unsigned int numBuckets, const KEY_TYPE* __restrict__ range,
         unsigned int* __restrict__ bucketOffset, unsigned int* __restrict__ bucketOfElement, unsigned int* __restrict__ offsetInBucket) {
-    float minValue = (float) (range[0]);
-    float maxValue = (float) (range[1]);
-    float bucketWidth = (maxValue-minValue)/numBuckets;
+    double minValue = (double) (range[0]);
+    double maxValue = (double) (range[1]);
+    double bucketWidth = (maxValue-minValue)/numBuckets;
     for (unsigned int index = blockDim.x*blockIdx.x+threadIdx.x; index < length; index += blockDim.x*gridDim.x) {
-        float key = (float) getValue(data[index]);
-        unsigned int bucketIndex = (bucketWidth > 0.0f ? min((unsigned int) ((key-minValue)/bucketWidth), numBuckets-1) : 0);
+        double key = (double) getValue(data[index]);
+        unsigned int bucketIndex = (bucketWidth > 0.0 ? min((unsigned int) ((key-minValue)/bucketWidth), numBuckets-1) : 0);
         offsetInBucket[index] = atomicAdd(&bucketOffset[bucketIndex], 1);
         bucketOfElement[index] = bucketIndex;
     }
@@ -170,19 +170,19 @@ __global__ void assignElementsToBuckets2(const DATA_TYPE* __restrict__ data, uns
 
     // Create a function composed of linear segments mapping data values to bucket indices.
 
-    __shared__ float segmentLowerBound[9];
-    __shared__ float segmentBaseIndex[9];
-    __shared__ float segmentIndexScale[9];
+    __shared__ double segmentLowerBound[9];
+    __shared__ double segmentBaseIndex[9];
+    __shared__ double segmentIndexScale[9];
     if (threadIdx.x == 0) {
-        segmentLowerBound[0] = elements[0]-0.2f*(elements[5]-elements[0]);
-        segmentLowerBound[1] = elements[5];
-        segmentLowerBound[2] = elements[10];
-        segmentLowerBound[3] = elements[20];
-        segmentLowerBound[4] = elements[30];
-        segmentLowerBound[5] = elements[40];
-        segmentLowerBound[6] = elements[50];
-        segmentLowerBound[7] = elements[60];
-        segmentLowerBound[8] = elements[63]+0.2f*(elements[63]-elements[58]);
+        segmentLowerBound[0] = (double)elements[0]-0.2*((double)elements[5]-(double)elements[0]);
+        segmentLowerBound[1] = (double)elements[5];
+        segmentLowerBound[2] = (double)elements[10];
+        segmentLowerBound[3] = (double)elements[20];
+        segmentLowerBound[4] = (double)elements[30];
+        segmentLowerBound[5] = (double)elements[40];
+        segmentLowerBound[6] = (double)elements[50];
+        segmentLowerBound[7] = (double)elements[60];
+        segmentLowerBound[8] = (double)elements[63]+0.2*((double)elements[63]-(double)elements[58]);
         segmentBaseIndex[0] = numBuckets/16;
         segmentBaseIndex[1] = 3*numBuckets/16;
         segmentBaseIndex[2] = 5*numBuckets/16;
@@ -203,12 +203,12 @@ __global__ void assignElementsToBuckets2(const DATA_TYPE* __restrict__ data, uns
     // Assign elements to buckets.
 
     for (unsigned int index = blockDim.x*blockIdx.x+threadIdx.x; index < length; index += blockDim.x*gridDim.x) {
-        float key = (float) getValue(data[index]);
+        double key = (double) getValue(data[index]);
         int segment;
         for (segment = 0; segment < 7 && key > segmentLowerBound[segment+1]; segment++)
             ;
-        unsigned int bucketIndex = segmentBaseIndex[segment]+(key-segmentLowerBound[segment])*segmentIndexScale[segment];
-        bucketIndex = min(max(0, bucketIndex), numBuckets-1);
+        int bi = (int) (segmentBaseIndex[segment]+(key-segmentLowerBound[segment])*segmentIndexScale[segment]);
+        unsigned int bucketIndex = (unsigned int) min(max(0, bi), (int) numBuckets-1);
         offsetInBucket[index] = atomicAdd(&bucketOffset[bucketIndex], 1);
         bucketOfElement[index] = bucketIndex;
     }

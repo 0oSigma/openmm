@@ -17,15 +17,15 @@
     real qq = CHARGE1*CHARGE2;
     real coulombDEdR = qq*(ONE_4PI_EPS0*invR*invR2 - gVal);
 #ifdef INCLUDE_ENERGY
-#ifdef USE_EWALD_RATIONAL_P3Q4
-    real hP = (EWALD_HP0 + er2*EWALD_HP1) + er4*(EWALD_HP2 + er2*EWALD_HP3);
-    real hQ = (1.0f + er2*EWALD_HQ1) + er4*((EWALD_HQ2 + er2*EWALD_HQ3) + er4*EWALD_HQ4);
+#ifdef __CUDACC__
+    real coulombEnergy = ONE_4PI_EPS0*qq*invR*erfcf(EWALD_ALPHA*r);
 #else
-    real hP = (EWALD_HP0 + er2*EWALD_HP1) + er4*((EWALD_HP2 + er2*EWALD_HP3) + er4*EWALD_HP4);
-    real hQ = (1.0f + er2*EWALD_HQ1) + er4*((EWALD_HQ2 + er2*EWALD_HQ3) + er4*(EWALD_HQ4 + er2*EWALD_HQ5));
+    real alphaR = EWALD_ALPHA*r;
+    real expAlphaRSqr = EXP(-(EWALD_ALPHA*EWALD_ALPHA)*r2);
+    real t = RECIP(1.0f+0.3275911f*alphaR);
+    real erfcAlphaR = (0.254829592f+(-0.284496736f+(1.421413741f+(-1.453152027f+1.061405429f*t)*t)*t)*t)*t*expAlphaRSqr;
+    real coulombEnergy = ONE_4PI_EPS0*qq*invR*erfcAlphaR;
 #endif
-    real hVal = __fdividef(hP, hQ);
-    real coulombEnergy = qq*(ONE_4PI_EPS0*invR - hVal);
 #endif
 #else
     real coulombDEdR = 0.0f;
@@ -75,9 +75,15 @@
     real qq = CHARGE1*CHARGE2;
     real coulombDEdR = qq*(ONE_4PI_EPS0*invR*invR2 - gVal);
 #ifdef INCLUDE_ENERGY
-    float4 hC = sEwaldH[lutIdx];
-    real hVal = hC.x + lutT*(hC.y + lutT*(hC.z + lutT*hC.w));
-    real coulombEnergy = qq*(ONE_4PI_EPS0*invR - hVal);
+#ifdef __CUDACC__
+    real coulombEnergy = ONE_4PI_EPS0*qq*invR*erfcf(EWALD_ALPHA*r);
+#else
+    real alphaR = EWALD_ALPHA*r;
+    real expAlphaRSqr = EXP(-(EWALD_ALPHA*EWALD_ALPHA)*r2);
+    real t = RECIP(1.0f+0.3275911f*alphaR);
+    real erfcAlphaR = (0.254829592f+(-0.284496736f+(1.421413741f+(-1.453152027f+1.061405429f*t)*t)*t)*t)*t*expAlphaRSqr;
+    real coulombEnergy = ONE_4PI_EPS0*qq*invR*erfcAlphaR;
+#endif
 #endif
 #else
     real coulombDEdR = 0.0f;
@@ -89,7 +95,7 @@
 #ifdef INCLUDE_ENERGY
     real ljEnergy = 0.0f;
 #endif
-#if HAS_LENNARD_JONES
+#if HAS_LENNARD_JONES && !defined(SKIP_LJ_INTERACTION)
     real sig = SIGMA_EPSILON1.x + SIGMA_EPSILON2.x;
     real sig2 = invR*sig;
     sig2 *= sig2;

@@ -196,6 +196,7 @@ void CommonUpdateStateDataKernel::setPositions(ContextImpl& context, const vecto
         cc.getPosqCorrection().upload(posCorrection);
     }
     cc.clearPosCellOffsets();
+    cc.markAtomOrderChanged();
     cc.reorderAtoms();
 }
 
@@ -4351,7 +4352,7 @@ void CommonApplyMonteCarloBarostatKernel::computeKineticEnergy(ContextImpl& cont
 }
 
 bool CommonApplyMonteCarloBarostatKernel::tryAsyncStep(ContextImpl& context, int groups, double pressure, double kT, int nMolecules,
-        double u1, double u2, double& volumeScale, int& numAttempted, int& numAccepted) {
+        double& volumeScale, int& numAttempted, int& numAccepted) {
     if (!hasAsyncKernels || components != 1 || !rigidMolecules || !cc.supportsGpuAsyncBarostat())
         return false;
     ContextSelector selector(cc);
@@ -4454,6 +4455,8 @@ bool CommonApplyMonteCarloBarostatKernel::tryAsyncStep(ContextImpl& context, int
         syncFallbackState();
         return false;
     }
+    double u1 = SimTKOpenMMUtilities::getUniformlyDistributedRandomNumber();
+    double u2 = SimTKOpenMMUtilities::getUniformlyDistributedRandomNumber();
     asyncSaveProposeKernel->setArg(17, u1);
     asyncSaveProposeKernel->execute(max(paddedNumAtoms, 256), 256);
     if (numSmallMolecules > 0)

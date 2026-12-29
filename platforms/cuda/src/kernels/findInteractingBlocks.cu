@@ -1466,8 +1466,10 @@ extern "C" __global__ __launch_bounds__(GROUP_SIZE,6) void findBlocksWithInterac
                                 for (int j = 0; j < tilesToStore; j++)
                                     interactingAtoms[(newTileStartIndex+j)*TILE_SIZE+indexInWarp] = buffer[indexInWarp+j*TILE_SIZE];
                             }
-                            if (indexInWarp+TILE_SIZE*tilesToStore < BUFFER_SIZE)
+                            if (indexInWarp+TILE_SIZE*tilesToStore < BUFFER_SIZE) {
                                 buffer[indexInWarp] = buffer[indexInWarp+TILE_SIZE*tilesToStore];
+                                flagsBuffer[indexInWarp] = flagsBuffer[indexInWarp+TILE_SIZE*tilesToStore];
+                            }
                             neighborsInBuffer -= TILE_SIZE*tilesToStore;
                         }
                     }

@@ -116,6 +116,7 @@ void CudaNonbondedUtilities::addInteraction(bool usesCutoff, bool usesPeriodic, 
         replacements["CUTOFF"] = "CUTOFF_"+context.intToString(forceGroup);
         replacements["CUTOFF_SQUARED"] = "CUTOFF_"+context.intToString(forceGroup)+"_SQUARED";
         groupKernelSource[forceGroup] += context.replaceStrings(kernel, replacements)+"\n";
+        groupInteractionCount[forceGroup]++;
     }
 }
 
@@ -253,7 +254,12 @@ void CudaNonbondedUtilities::initialize(const System& system) {
 
     maxCutoff = getMaxCutoffDistance();
     useDeviceBox = (context.hasDeviceBoxFloat() && kernelSource == CudaKernelSources::nonbonded);
-    useFastForce = (context.hasFastForce() && kernelSource == CudaKernelSources::nonbonded);
+    bool onlyStandardNonbonded = !groupKernelSource.empty();
+    for (const auto& entry : groupKernelSource) {
+        if (groupInteractionCount[entry.first] != 1 || entry.second.find("SKIP_LJ_INTERACTION") == string::npos)
+            onlyStandardNonbonded = false;
+    }
+    useFastForce = (context.hasFastForce() && kernelSource == CudaKernelSources::nonbonded && useNeighborList && onlyStandardNonbonded);
     useMortonTorus = (useCutoff && usePeriodic && !context.getBoxIsTriclinic() && !context.getUseDoublePrecision() && context.getPlatformData().contexts.size() == 1 && numAtomBlocks <= 65000);
     findWarpsPerBlock = (useCutoff && context.getPlatformData().contexts.size() == 1)
         ? (numAtomBlocks <= 1024 ? 4 : (numAtomBlocks <= 4096 ? 2 : 1))
@@ -925,6 +931,8 @@ CUfunction CudaNonbondedUtilities::createInteractionKernel(const string& source,
         defines["USE_DEVICE_BOX"] = "1";
     if (useFastForce)
         defines["USE_FAST_FORCE"] = "1";
+    if (context.getPlatformData().deterministicForces)
+        defines["DETERMINISTIC_FORCES"] = "1";
     defines["ENABLE_SHUFFLE"] = "1";
     if (includeForces)
         defines["INCLUDE_FORCES"] = "1";
@@ -1133,7 +1141,12 @@ CUfunction CudaNonbondedUtilities::createInteractionKernel(const string& source,
                     }
                 }
                 replacements["EWALD_LUT_DECL"] = "";
-                if (params.size() == 1 && params[0].getName() == "sigmaEpsilon" && params[0].getType() == "float2")
+                int activeInteractionCount = 0;
+                for (int i = 0; i < 32; i++)
+                    if ((groups&(1<<i)) != 0 && groupInteractionCount.find(i) != groupInteractionCount.end())
+                        activeInteractionCount += groupInteractionCount[i];
+                if (activeInteractionCount == 1 && source.find("SKIP_LJ_INTERACTION") != string::npos &&
+                        params.size() == 1 && params[0].getName() == "sigmaEpsilon" && params[0].getType() == "float2")
                     defines["USE_LJ_SKIP_COMPACT"] = "1";
             }
         }
@@ -1290,7 +1303,12 @@ CUfunction CudaNonbondedUtilities::createInteractionKernel(const string& source,
                     }
                 }
                 replacements["EWALD_LUT_DECL"] = "";
-                if (params.size() == 1 && params[0].getName() == "sigmaEpsilon" && params[0].getType() == "float2")
+                int activeInteractionCount = 0;
+                for (int i = 0; i < 32; i++)
+                    if ((groups&(1<<i)) != 0 && groupInteractionCount.find(i) != groupInteractionCount.end())
+                        activeInteractionCount += groupInteractionCount[i];
+                if (activeInteractionCount == 1 && source.find("SKIP_LJ_INTERACTION") != string::npos &&
+                        params.size() == 1 && params[0].getName() == "sigmaEpsilon" && params[0].getType() == "float2")
                     defines["USE_LJ_SKIP_COMPACT"] = "1";
             }
         }

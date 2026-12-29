@@ -1334,7 +1334,7 @@ public:
      */
     void computeKineticEnergy(ContextImpl& context, std::vector<double>& ke);
     bool tryAsyncStep(ContextImpl& context, int groups, double pressure, double kT, int numMolecules,
-            double u1, double u2, double& volumeScale, int& numAttempted, int& numAccepted);
+            double& volumeScale, int& numAttempted, int& numAccepted);
 private:
     void ensureMoleculesInitialized(ContextImpl& context);
     ComputeContext& cc;

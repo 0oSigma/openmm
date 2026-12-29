@@ -71,11 +71,9 @@ void MonteCarloBarostatImpl::updateContextState(ContextImpl& context, bool& forc
     if (isCuda && dynamic_cast<const LangevinMiddleIntegrator*>(&context.getIntegrator()) != NULL) {
         double pressure = context.getParameter(MonteCarloBarostat::Pressure())*(AVOGADRO*1e-25);
         double kT = BOLTZ*context.getParameter(MonteCarloBarostat::Temperature());
-        double u1 = SimTKOpenMMUtilities::getUniformlyDistributedRandomNumber();
-        double u2 = SimTKOpenMMUtilities::getUniformlyDistributedRandomNumber();
         if (kernel.getAs<ApplyMonteCarloBarostatKernel>().tryAsyncStep(
                 context, groups, pressure, kT, (int) context.getMolecules().size(),
-                u1, u2, volumeScale, numAttempted, numAccepted)) {
+                volumeScale, numAttempted, numAccepted)) {
             context.setBarostatForcesValid(groups);
             forcesInvalid = true;
             return;

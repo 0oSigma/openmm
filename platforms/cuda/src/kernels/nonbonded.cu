@@ -207,14 +207,17 @@ extern "C" __global__ void computeNonbonded(
             // This tile is on the diagonal.
 #if defined(USE_SYMMETRIC) && defined(USE_CUTOFF) && defined(USE_EXCLUSIONS) && !defined(USE_DOUBLE_PRECISION) && defined(FAST_REGISTER_TILED_NB)
 #ifdef USE_PERIODIC
-            real4 blockSizeX = blockSize[x];
-            bool diagSinglePbc = (0.5f*periodicBoxSize.x - (boxScaleX*blockSizeX.x + PADDING) >= MAX_CUTOFF &&
-                                  0.5f*periodicBoxSize.y - (boxScaleY*blockSizeX.y + PADDING) >= MAX_CUTOFF &&
-                                  0.5f*periodicBoxSize.z - (boxScaleZ*blockSizeX.z + PADDING) >= MAX_CUTOFF);
-            if (diagSinglePbc) {
-                real4 blockCenterX = blockCenter[x];
-                blockCenterX.x *= boxScaleX; blockCenterX.y *= boxScaleY; blockCenterX.z *= boxScaleZ;
-                APPLY_PERIODIC_TO_POS_WITH_CENTER(posq1, blockCenterX)
+            bool diagSinglePbc = false;
+            if (numTileIndices > 0) {
+                real4 blockSizeX = blockSize[x];
+                diagSinglePbc = (0.5f*periodicBoxSize.x - (boxScaleX*blockSizeX.x + PADDING) >= MAX_CUTOFF &&
+                                 0.5f*periodicBoxSize.y - (boxScaleY*blockSizeX.y + PADDING) >= MAX_CUTOFF &&
+                                 0.5f*periodicBoxSize.z - (boxScaleZ*blockSizeX.z + PADDING) >= MAX_CUTOFF);
+                if (diagSinglePbc) {
+                    real4 blockCenterX = blockCenter[x];
+                    blockCenterX.x *= boxScaleX; blockCenterX.y *= boxScaleY; blockCenterX.z *= boxScaleZ;
+                    APPLY_PERIODIC_TO_POS_WITH_CENTER(posq1, blockCenterX)
+                }
             }
 #endif
             tileflags rotExcl = (excl >> tgx) | (excl << (TILE_SIZE - tgx));
@@ -357,15 +360,18 @@ extern "C" __global__ void computeNonbonded(
 #endif
 #if defined(USE_SYMMETRIC) && defined(USE_CUTOFF) && defined(USE_EXCLUSIONS) && !defined(USE_DOUBLE_PRECISION) && defined(FAST_REGISTER_TILED_NB)
 #ifdef USE_PERIODIC
-            real4 blockSizeX = blockSize[x];
-            bool offSinglePbc = (0.5f*periodicBoxSize.x - (boxScaleX*blockSizeX.x + PADDING) >= MAX_CUTOFF &&
-                                 0.5f*periodicBoxSize.y - (boxScaleY*blockSizeX.y + PADDING) >= MAX_CUTOFF &&
-                                 0.5f*periodicBoxSize.z - (boxScaleZ*blockSizeX.z + PADDING) >= MAX_CUTOFF);
-            if (offSinglePbc) {
-                real4 blockCenterX = blockCenter[x];
-                blockCenterX.x *= boxScaleX; blockCenterX.y *= boxScaleY; blockCenterX.z *= boxScaleZ;
-                APPLY_PERIODIC_TO_POS_WITH_CENTER(posq1, blockCenterX)
-                APPLY_PERIODIC_TO_POS_WITH_CENTER(shflPosq, blockCenterX)
+            bool offSinglePbc = false;
+            if (numTileIndices > 0) {
+                real4 blockSizeX = blockSize[x];
+                offSinglePbc = (0.5f*periodicBoxSize.x - (boxScaleX*blockSizeX.x + PADDING) >= MAX_CUTOFF &&
+                                0.5f*periodicBoxSize.y - (boxScaleY*blockSizeX.y + PADDING) >= MAX_CUTOFF &&
+                                0.5f*periodicBoxSize.z - (boxScaleZ*blockSizeX.z + PADDING) >= MAX_CUTOFF);
+                if (offSinglePbc) {
+                    real4 blockCenterX = blockCenter[x];
+                    blockCenterX.x *= boxScaleX; blockCenterX.y *= boxScaleY; blockCenterX.z *= boxScaleZ;
+                    APPLY_PERIODIC_TO_POS_WITH_CENTER(posq1, blockCenterX)
+                    APPLY_PERIODIC_TO_POS_WITH_CENTER(shflPosq, blockCenterX)
+                }
             }
 #endif
             unsigned int tj = tgx;
@@ -526,6 +532,7 @@ extern "C" __global__ void computeNonbonded(
         const bool hasExclusions = false;
         int x = tiles[pos];
         if (x != prevX) {
+#ifndef DETERMINISTIC_FORCES
             if (prevX != -1) {
 #ifdef INCLUDE_FORCES
                 f1_0.x += __shfl_xor_sync(0xffffffff, f1_0.x, 8); f1_0.x += __shfl_xor_sync(0xffffffff, f1_0.x, 16);
@@ -577,6 +584,7 @@ extern "C" __global__ void computeNonbonded(
 #endif
 #endif
             }
+#endif
             prevX = x;
             f1_0 = make_real3(0); f1_1 = make_real3(0); f1_2 = make_real3(0); f1_3 = make_real3(0);
 #ifdef USE_LJ_SKIP_COMPACT
@@ -1404,8 +1412,64 @@ extern "C" __global__ void computeNonbonded(
         }
 #endif
 #endif
+#ifdef DETERMINISTIC_FORCES
+#ifdef INCLUDE_FORCES
+        f1_0.x += __shfl_xor_sync(0xffffffff, f1_0.x, 8); f1_0.x += __shfl_xor_sync(0xffffffff, f1_0.x, 16);
+        f1_0.y += __shfl_xor_sync(0xffffffff, f1_0.y, 8); f1_0.y += __shfl_xor_sync(0xffffffff, f1_0.y, 16);
+        f1_0.z += __shfl_xor_sync(0xffffffff, f1_0.z, 8); f1_0.z += __shfl_xor_sync(0xffffffff, f1_0.z, 16);
+        f1_1.x += __shfl_xor_sync(0xffffffff, f1_1.x, 8); f1_1.x += __shfl_xor_sync(0xffffffff, f1_1.x, 16);
+        f1_1.y += __shfl_xor_sync(0xffffffff, f1_1.y, 8); f1_1.y += __shfl_xor_sync(0xffffffff, f1_1.y, 16);
+        f1_1.z += __shfl_xor_sync(0xffffffff, f1_1.z, 8); f1_1.z += __shfl_xor_sync(0xffffffff, f1_1.z, 16);
+        f1_2.x += __shfl_xor_sync(0xffffffff, f1_2.x, 8); f1_2.x += __shfl_xor_sync(0xffffffff, f1_2.x, 16);
+        f1_2.y += __shfl_xor_sync(0xffffffff, f1_2.y, 8); f1_2.y += __shfl_xor_sync(0xffffffff, f1_2.y, 16);
+        f1_2.z += __shfl_xor_sync(0xffffffff, f1_2.z, 8); f1_2.z += __shfl_xor_sync(0xffffffff, f1_2.z, 16);
+        f1_3.x += __shfl_xor_sync(0xffffffff, f1_3.x, 8); f1_3.x += __shfl_xor_sync(0xffffffff, f1_3.x, 16);
+        f1_3.y += __shfl_xor_sync(0xffffffff, f1_3.y, 8); f1_3.y += __shfl_xor_sync(0xffffffff, f1_3.y, 16);
+        f1_3.z += __shfl_xor_sync(0xffffffff, f1_3.z, 8); f1_3.z += __shfl_xor_sync(0xffffffff, f1_3.z, 16);
+        {
+            real3 outF = (cLane == 0 ? f1_0 : (cLane == 1 ? f1_1 : (cLane == 2 ? f1_2 : f1_3)));
+            unsigned int outAtom = x*TILE_SIZE + tgx;
+#ifdef USE_LJ_SKIP_COMPACT
+            __syncwarp();
+            smemF2x[tbx + tgx] = outF.x;
+            smemF2y[tbx + tgx] = outF.y;
+            smemF2z[tbx + tgx] = outF.z;
+            __syncwarp();
+            if (outAtom < NUM_ATOMS) {
+                real ox = smemF2x[tbx + prevXDst];
+                real oy = smemF2y[tbx + prevXDst];
+                real oz = smemF2z[tbx + prevXDst];
+#ifdef USE_FAST_FORCE
+                addFastForceAxis(outAtom, ox, fastForce, longForceDirty, forceBuffers);
+                addFastForceAxis(outAtom+PADDED_NUM_ATOMS, oy, fastForce, longForceDirty, forceBuffers);
+                addFastForceAxis(outAtom+2*PADDED_NUM_ATOMS, oz, fastForce, longForceDirty, forceBuffers);
+#else
+                atomicAdd(&forceBuffers[outAtom], static_cast<unsigned long long>(realToFixedPoint(ox)));
+                atomicAdd(&forceBuffers[outAtom+PADDED_NUM_ATOMS], static_cast<unsigned long long>(realToFixedPoint(oy)));
+                atomicAdd(&forceBuffers[outAtom+2*PADDED_NUM_ATOMS], static_cast<unsigned long long>(realToFixedPoint(oz)));
+#endif
+            }
+            __syncwarp();
+#else
+            if (outAtom < NUM_ATOMS) {
+#ifdef USE_FAST_FORCE
+                addFastForceAxis(outAtom, outF.x, fastForce, longForceDirty, forceBuffers);
+                addFastForceAxis(outAtom+PADDED_NUM_ATOMS, outF.y, fastForce, longForceDirty, forceBuffers);
+                addFastForceAxis(outAtom+2*PADDED_NUM_ATOMS, outF.z, fastForce, longForceDirty, forceBuffers);
+#else
+                atomicAdd(&forceBuffers[outAtom], static_cast<unsigned long long>(realToFixedPoint(outF.x)));
+                atomicAdd(&forceBuffers[outAtom+PADDED_NUM_ATOMS], static_cast<unsigned long long>(realToFixedPoint(outF.y)));
+                atomicAdd(&forceBuffers[outAtom+2*PADDED_NUM_ATOMS], static_cast<unsigned long long>(realToFixedPoint(outF.z)));
+#endif
+            }
+#endif
+        }
+        f1_0 = make_real3(0); f1_1 = make_real3(0); f1_2 = make_real3(0); f1_3 = make_real3(0);
+#endif
+#endif
         pos++;
     }
+#ifndef DETERMINISTIC_FORCES
     if (prevX != -1) {
 #ifdef INCLUDE_FORCES
         f1_0.x += __shfl_xor_sync(0xffffffff, f1_0.x, 8); f1_0.x += __shfl_xor_sync(0xffffffff, f1_0.x, 16);
@@ -1456,6 +1520,7 @@ extern "C" __global__ void computeNonbonded(
 #endif
 #endif
     }
+#endif
 #else
 #ifdef USE_NEIGHBOR_LIST
     const unsigned int numTiles = interactionCount[0];

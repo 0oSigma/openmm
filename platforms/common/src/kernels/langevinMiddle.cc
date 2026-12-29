@@ -142,7 +142,7 @@ KERNEL void selectLangevinStepSize(int numAtoms, int paddedNumAtoms, mixed maxSt
         paramBuffer[LOCAL_ID] = params[LOCAL_ID];
 }
 
-#if defined(__CUDACC__) && (defined(USE_MIXED_PRECISION) || defined(USE_DOUBLE_PRECISION))
+#if defined(__CUDACC__) && defined(USE_MIXED_PRECISION)
 inline DEVICE mixed fastRcpLM(mixed x) {
     mixed y = (mixed) __frcp_rn((float) x);
     return y * fma(-x, y, 2.0);
@@ -580,7 +580,7 @@ KERNEL void integrateLangevinMiddleFused(
             c_real fac3 = (atoms.w != -1) ? (-(c_real)2.0 * avgMass * c_rcp(rij3sq)) : (c_real)0;
             bool converged = false;
             int iteration = 0;
-            while (iteration < 15 && !converged) {
+            while (iteration < 150 && !converged) {
                 converged = true;
                 c_real rrpr = (cv0.x-cv1.x)*rij1.x + (cv0.y-cv1.y)*rij1.y + (cv0.z-cv1.z)*rij1.z;
                 c_real delta = fac1*rrpr;
@@ -655,7 +655,7 @@ KERNEL void integrateLangevinMiddleFused(
             c_real d2tol = d2 * tol;
             converged = false;
             iteration = 0;
-            while (iteration < 15 && !converged) {
+            while (iteration < 150 && !converged) {
                 converged = true;
                 c_real3 rpij = make_c_real3(xp0.x-xp1.x, xp0.y-xp1.y, xp0.z-xp1.z);
                 c_real rpsqij = rpij.x*rpij.x + rpij.y*rpij.y + rpij.z*rpij.z;

@@ -31,7 +31,7 @@
 
 using namespace OpenMM;
 
-CudaArray::CudaArray() : pointer(0), ownsMemory(false) {
+CudaArray::CudaArray() : context(NULL), pointer(0), size(0), elementSize(0), ownsMemory(false) {
 }
 
 CudaArray::CudaArray(CudaContext& context, size_t size, int elementSize, const std::string& name) : pointer(0) {

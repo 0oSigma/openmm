@@ -362,6 +362,7 @@ private:
     std::vector<std::string> energyParameterDerivatives;
     std::map<int, double> groupCutoff;
     std::map<int, std::string> groupKernelSource;
+    std::map<int, int> groupInteractionCount;
     double maxCutoff;
     double ewaldTableAlpha, ewaldTableCutoff, ewaldTableOne4piEps0;
     Vec3 lastPeriodicBoxVecX, lastPeriodicBoxVecY, lastPeriodicBoxVecZ;

@@ -904,6 +904,10 @@ void CudaContext::mergeFastAndPmeForce() {
     executeKernel(mergeFastForceKernel, args, numAtoms, 256);
 }
 
+bool CudaContext::hasFusedCMMotion() const {
+    return (hasFastForce() && !platformData.deterministicForces && cmRemoverCount == 1 && !hasZeroMassAtom && computeCapability >= 6.0);
+}
+
 void CudaContext::prepareFusedCMMotion() {
     if (!hasFusedCMMotion())
         return;
@@ -1488,15 +1492,6 @@ bool CudaContext::checkAsyncBarostatHeadroom() {
         if (!nonbonded->updateFromAsyncCounts(pinnedAsyncBarostatCounts[s][0], pinnedAsyncBarostatCounts[s][1]))
             return false;
     }
-    int o = s ^ 1;
-    if (asyncBarostatCountPending[o]) {
-        ContextSelector selector(*this);
-        if (cuEventQuery(asyncBarostatCountEvent[o]) == CUDA_SUCCESS) {
-            asyncBarostatCountPending[o] = false;
-            if (!nonbonded->updateFromAsyncCounts(pinnedAsyncBarostatCounts[o][0], pinnedAsyncBarostatCounts[o][1]))
-                return false;
-        }
-    }
     if (atomsWereReordered || forceNextReorder)
         return false;
     return nonbonded->hasSafeAsyncHeadroom();
@@ -1557,13 +1552,13 @@ struct CudaContext::GpuMoleculeGroup {
 namespace {
 class ReorderSortTrait : public ComputeSortImpl::SortTrait {
     int getDataSize() const { return 8; }
-    int getKeySize() const { return 4; }
+    int getKeySize() const { return 8; }
     const char* getDataType() const { return "uint2"; }
-    const char* getKeyType() const { return "unsigned int"; }
-    const char* getMinKey() const { return "0u"; }
-    const char* getMaxKey() const { return "0xffffffffu"; }
+    const char* getKeyType() const { return "unsigned long long"; }
+    const char* getMinKey() const { return "0ull"; }
+    const char* getMaxKey() const { return "0xffffffffffffffffull"; }
     const char* getMaxValue() const { return "make_uint2(0xffffffffu, 0xffffffffu)"; }
-    const char* getSortKey() const { return "value.x"; }
+    const char* getSortKey() const { return "(((unsigned long long) value.x << 32) | (unsigned long long) value.y)"; }
 };
 }
 

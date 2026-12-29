@@ -395,10 +395,20 @@ void CommonCalcNonbondedForceKernel::commonInitialize(const System& system, cons
         if (cc.getContextIndex() == 0) {
             paramsDefines["INCLUDE_EWALD"] = "1";
             paramsDefines["EWALD_SELF_ENERGY_SCALE"] = cc.doubleToString(ONE_4PI_EPS0*alpha/sqrt(M_PI));
+            double selfComp = 0.0, chargeComp = 0.0;
+            const double selfScale = ONE_4PI_EPS0*alpha/sqrt(M_PI);
             for (int i = 0; i < numParticles; i++) {
-                ewaldSelfEnergy -= baseParticleParamVec[i].x*baseParticleParamVec[i].x*ONE_4PI_EPS0*alpha/sqrt(M_PI);
-                totalCharge += baseParticleParamVec[i].x;
+                double q = baseParticleParamVec[i].x;
+                double dSelf = -q*q*selfScale;
+                double tSelf = ewaldSelfEnergy + dSelf;
+                selfComp += (fabs(ewaldSelfEnergy) >= fabs(dSelf) ? (ewaldSelfEnergy - tSelf) + dSelf : (dSelf - tSelf) + ewaldSelfEnergy);
+                ewaldSelfEnergy = tSelf;
+                double tCharge = totalCharge + q;
+                chargeComp += (fabs(totalCharge) >= fabs(q) ? (totalCharge - tCharge) + q : (q - tCharge) + totalCharge);
+                totalCharge = tCharge;
             }
+            ewaldSelfEnergy += selfComp;
+            totalCharge += chargeComp;
 
             // Create the reciprocal space kernels.
 
@@ -449,10 +459,20 @@ void CommonCalcNonbondedForceKernel::commonInitialize(const System& system, cons
         if (cc.getContextIndex() == 0) {
             paramsDefines["INCLUDE_EWALD"] = "1";
             paramsDefines["EWALD_SELF_ENERGY_SCALE"] = cc.doubleToString(ONE_4PI_EPS0*alpha/sqrt(M_PI));
+            double selfComp = 0.0, chargeComp = 0.0;
+            const double selfScale = ONE_4PI_EPS0*alpha/sqrt(M_PI);
             for (int i = 0; i < numParticles; i++) {
-                ewaldSelfEnergy -= baseParticleParamVec[i].x*baseParticleParamVec[i].x*ONE_4PI_EPS0*alpha/sqrt(M_PI);
-                totalCharge += baseParticleParamVec[i].x;
+                double q = baseParticleParamVec[i].x;
+                double dSelf = -q*q*selfScale;
+                double tSelf = ewaldSelfEnergy + dSelf;
+                selfComp += (fabs(ewaldSelfEnergy) >= fabs(dSelf) ? (ewaldSelfEnergy - tSelf) + dSelf : (dSelf - tSelf) + ewaldSelfEnergy);
+                ewaldSelfEnergy = tSelf;
+                double tCharge = totalCharge + q;
+                chargeComp += (fabs(totalCharge) >= fabs(q) ? (totalCharge - tCharge) + q : (q - tCharge) + totalCharge);
+                totalCharge = tCharge;
             }
+            ewaldSelfEnergy += selfComp;
+            totalCharge += chargeComp;
             if (doLJPME) {
                 paramsDefines["INCLUDE_LJPME"] = "1";
                 paramsDefines["LJPME_SELF_ENERGY_SCALE"] = cc.doubleToString(pow(dispersionAlpha, 6)/3.0);
@@ -567,7 +587,8 @@ void CommonCalcNonbondedForceKernel::commonInitialize(const System& system, cons
                     int nyPad = gridSizeY | 1;
                     int dynSmemBytes = gridSizeX * nyPad * (int)(2 * sizeof(float));
                     int staticSmemBytes = (gridSizeX + gridSizeY) * (int)(3 * sizeof(float)) + 256;
-                    int eBufSize = (usePmeQueue ? (int)pmeEnergyBuffer.getSize() : (int)cc.getEnergyBuffer().getSize());
+                    int eBufSize = (usePmeQueue ? (int)pmeEnergyBuffer.getSize() :
+                            (cc.getEnergyBuffer().isInitialized() ? (int)cc.getEnergyBuffer().getSize() : cc.getNumThreadBlocks() * ComputeContext::ThreadBlockSize));
                     if (dynSmemBytes + staticSmemBytes <= 96000 && eBufSize >= gridSizeZ / 2 + 1 &&
                             cc.getMaxThreadBlockSize() >= 256) {
                         useFusedPmeFft = true;

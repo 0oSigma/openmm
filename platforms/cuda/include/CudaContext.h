@@ -733,9 +733,7 @@ public:
         return (hasFastForce() && (++pmeDirectForceClaimCount == 1));
     }
     void mergeFastAndPmeForce();
-    bool hasFusedCMMotion() const {
-        return (hasFastForce() && cmRemoverCount == 1 && !hasZeroMassAtom && computeCapability >= 6.0);
-    }
+    bool hasFusedCMMotion() const;
     ArrayInterface& getCMStateBuffer() {
         return cmState;
     }
