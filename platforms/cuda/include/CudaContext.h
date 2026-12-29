@@ -52,6 +52,8 @@ typedef unsigned int tileflags;
 
 namespace OpenMM {
 
+class CudaSort;
+
 /**
  * This class contains the information associated with a Context by the CUDA Platform.  Each CudaContext is
  * specific to a particular device, and manages data structures and kernels for that device.  When running a simulation
@@ -227,6 +229,7 @@ public:
      * Get the array which contains the force on each atom (represented as three long longs in 64 bit fixed point).
      */
     CudaArray& getForce() {
+        longForceExternallyUsed = true;
         return force;
     }
     /**
@@ -240,6 +243,10 @@ public:
      * This is a synonym for getForce().  It exists to satisfy the ComputeContext interface.
      */
     CudaArray& getLongForceBuffer() {
+        longForceExternallyUsed = true;
+        return force;
+    }
+    CudaArray& getRawLongForceBuffer() {
         return force;
     }
     /**
@@ -283,6 +290,19 @@ public:
     CudaArray& getAtomIndexArray() {
         return atomIndexDevice;
     }
+    bool hasDevicePosCellOffsets() const {
+        return true;
+    }
+    CudaArray& getPosCellOffsetsArray() {
+        return posCellOffsetsDevice;
+    }
+    void clearPosCellOffsets();
+    void markDevicePosCellOffsetsUpdated() {
+        hostPosCellOffsetsDirty = true;
+        devicePosCellOffsetsDirty = false;
+        hasNonZeroCellOffsets = true;
+    }
+    bool unwrapPositionsOnDevice(const Vec3& a, const Vec3& b, const Vec3& c);
     /**
      * Create a CUDA module from source code.
      *
@@ -350,6 +370,7 @@ public:
      * Clear all buffers that have been registered with addAutoclearBuffer().
      */
     void clearAutoclearBuffers();
+    void clearAutoclearBuffers(bool includeEnergy);
     /**
      * Sum the buffer containing energy.
      */
@@ -423,6 +444,8 @@ public:
      * Get the vectors defining the periodic box.
      */
     void getPeriodicBoxVectors(Vec3& a, Vec3& b, Vec3& c) const {
+        if (hostBoxDirty)
+            syncHostBoxFromDevice();
         a = Vec3(periodicBoxVecX.x, periodicBoxVecX.y, periodicBoxVecX.z);
         b = Vec3(periodicBoxVecY.x, periodicBoxVecY.y, periodicBoxVecY.z);
         c = Vec3(periodicBoxVecZ.x, periodicBoxVecZ.y, periodicBoxVecZ.z);
@@ -431,6 +454,8 @@ public:
      * Set the vectors defining the periodic box.
      */
     void setPeriodicBoxVectors(const Vec3& a, const Vec3& b, const Vec3& c) {
+        hostBoxDirty = false;
+        hostBoxVersion++;
         periodicBoxVecX = make_double4(a[0], a[1], a[2], 0.0);
         periodicBoxVecY = make_double4(b[0], b[1], b[2], 0.0);
         periodicBoxVecZ = make_double4(c[0], c[1], c[2], 0.0);
@@ -441,17 +466,22 @@ public:
         invPeriodicBoxSize = make_double4(1.0/a[0], 1.0/b[1], 1.0/c[2], 0.0);
         periodicBoxSizeFloat = make_float4((float) a[0], (float) b[1], (float) c[2], 0.0f);
         invPeriodicBoxSizeFloat = make_float4(1.0f/(float) a[0], 1.0f/(float) b[1], 1.0f/(float) c[2], 0.0f);
+        onPeriodicBoxVectorsUpdated();
     }
     /**
      * Get the size of the periodic box.
      */
     double4 getPeriodicBoxSize() const {
+        if (hostBoxDirty)
+            syncHostBoxFromDevice();
         return periodicBoxSize;
     }
     /**
      * Get the inverse of the size of the periodic box.
      */
     double4 getInvPeriodicBoxSize() const {
+        if (hostBoxDirty)
+            syncHostBoxFromDevice();
         return invPeriodicBoxSize;
     }
     /**
@@ -459,6 +489,8 @@ public:
      * this context's precision.  This value is suitable for passing to kernels as an argument.
      */
     void* getPeriodicBoxSizePointer() {
+        if (hostBoxDirty)
+            syncHostBoxFromDevice();
         return (useDoublePrecision ? reinterpret_cast<void*>(&periodicBoxSize) : reinterpret_cast<void*>(&periodicBoxSizeFloat));
     }
     /**
@@ -466,6 +498,8 @@ public:
      * this context's precision.  This value is suitable for passing to kernels as an argument.
      */
     void* getInvPeriodicBoxSizePointer() {
+        if (hostBoxDirty)
+            syncHostBoxFromDevice();
         return (useDoublePrecision ? reinterpret_cast<void*>(&invPeriodicBoxSize) : reinterpret_cast<void*>(&invPeriodicBoxSizeFloat));
     }
     /**
@@ -473,6 +507,8 @@ public:
      * this context's precision.  This value is suitable for passing to kernels as an argument.
      */
     void* getPeriodicBoxVecXPointer() {
+        if (hostBoxDirty)
+            syncHostBoxFromDevice();
         return (useDoublePrecision ? reinterpret_cast<void*>(&periodicBoxVecX) : reinterpret_cast<void*>(&periodicBoxVecXFloat));
     }
     /**
@@ -480,6 +516,8 @@ public:
      * this context's precision.  This value is suitable for passing to kernels as an argument.
      */
     void* getPeriodicBoxVecYPointer() {
+        if (hostBoxDirty)
+            syncHostBoxFromDevice();
         return (useDoublePrecision ? reinterpret_cast<void*>(&periodicBoxVecY) : reinterpret_cast<void*>(&periodicBoxVecYFloat));
     }
     /**
@@ -487,6 +525,8 @@ public:
      * this context's precision.  This value is suitable for passing to kernels as an argument.
      */
     void* getPeriodicBoxVecZPointer() {
+        if (hostBoxDirty)
+            syncHostBoxFromDevice();
         return (useDoublePrecision ? reinterpret_cast<void*>(&periodicBoxVecZ) : reinterpret_cast<void*>(&periodicBoxVecZFloat));
     }
     /**
@@ -578,7 +618,144 @@ public:
      * Get the flags that should be used when creating CUevent objects.
      */
     unsigned int getEventFlags();
+    bool supportsStepGraph() const;
+    bool isCapturingStepGraph() const {
+        return stepGraphCapturing;
+    }
+    bool isCapturingForceEnergyGraph() const {
+        return feGraphCapturing;
+    }
+    void addForceEnergyHostTerm(double c0, double c1) {
+        feHostC0 += c0;
+        feHostC1 += c1;
+    }
+    void disableStepGraph() {
+        stepGraphDisabled = true;
+        feGraphDisabled = true;
+    }
+    void invalidateStepGraph() {
+        stepGraphInvalidated = true;
+        feGraphInvalidated = true;
+        forcesCleanForStepGraph = false;
+    }
+    bool hasValidStepGraph(int groups) const;
+    bool beginStepGraphCapture(int groups);
+    bool endStepGraphCapture();
+    void launchStepGraph(int count);
+    int getMaxGraphBatchSteps() const;
+    void advanceGraphBatchCounters(int count, double stepSize);
+    bool supportsForceEnergyGraph() const;
+    bool hasValidForceEnergyGraph(int groups, bool skipMerge=false) const;
+    bool beginForceEnergyGraphCapture(int groups, bool skipMerge=false);
+    bool isForceEnergyGraphSkipMerge() const {
+        return feGraphSkipsMerge;
+    }
+    bool endForceEnergyGraphCapture(double hostEnergy);
+    bool launchForceEnergyGraphAsync(int slot, double& hostEnergyOut);
+    bool finishBarostatForceEnergyAsync(double& initialEnergy, double& finalEnergy, double initialHostEnergy, double finalHostEnergy);
+    bool isHostBoxDirty() const {
+        return hostBoxDirty;
+    }
+    bool supportsGpuAsyncBarostat() const;
+    ArrayInterface& getDeviceBoxDouble() {
+        return deviceBoxDouble;
+    }
+    ArrayInterface& getEnergySumBuffer() {
+        return energySum;
+    }
+    ArrayInterface& getNonbondedInteractionCount();
+    unsigned int getNonbondedMaxTiles() const;
+    unsigned int getNonbondedMaxSinglePairs() const;
+    double getForceEnergyHostC1() const {
+        return feHostC1;
+    }
+    double getMinAllowedBoxSize() const;
+    unsigned long long getHostBoxVersion() const {
+        return hostBoxVersion;
+    }
+    void markHostBoxDirty() {
+        hostBoxDirty = true;
+    }
+    void syncHostBoxFromDevice() const;
+    bool checkAsyncBarostatHeadroom();
+    bool launchForceEnergyGraphGpuOnly(int groups);
+    void enqueueAsyncBarostatCountDownload(ArrayInterface& maxCountsBuf);
+    bool hasDeviceBoxFloat() const {
+        return useDeviceBox;
+    }
+    ArrayInterface& getDeviceBoxFloat() {
+        return deviceBoxFloat;
+    }
+    CudaArray& getDeviceBoxFloatCuda() {
+        return deviceBoxFloat;
+    }
+    void markStepGraphBoxDependent() {
+        stepGraphBoxIndependent = false;
+        feGraphBoxIndependent = false;
+    }
+    bool hasNonZeroPosCellOffsets() const {
+        return hasNonZeroCellOffsets;
+    }
+    bool hasFastForce() const {
+        return useFastForce && platformData.contexts.size() == 1;
+    }
+    ArrayInterface& getFastForce() {
+        return fastForce;
+    }
+    CudaArray& getFastForceCuda() {
+        return fastForce;
+    }
+    ArrayInterface& getLongForceDirty() {
+        return longForceDirty;
+    }
+    CudaArray& getLongForceDirtyCuda() {
+        return longForceDirty;
+    }
+    bool isLongForceExternallyUsed() const {
+        return longForceExternallyUsed;
+    }
+    bool canSkipStepGraphForceClear() const;
+    void markForcesNotCleanForStepGraph() {
+        forcesCleanForStepGraph = false;
+    }
+    void markForcesCleanForStepGraph() {
+        forcesCleanForStepGraph = true;
+    }
+    void ensureForcesCleanForStepGraph();
+    void markLongForceDirtyOnDevice();
+    ArrayInterface& getPmeForce() {
+        return pmeForce;
+    }
+    CudaArray& getPmeForceCuda() {
+        return pmeForce;
+    }
+    bool claimDirectPmeForce() {
+        return (hasFastForce() && (++pmeDirectForceClaimCount == 1));
+    }
+    void mergeFastAndPmeForce();
+    bool hasFusedCMMotion() const {
+        return (hasFastForce() && cmRemoverCount == 1 && !hasZeroMassAtom && computeCapability >= 6.0);
+    }
+    ArrayInterface& getCMStateBuffer() {
+        return cmState;
+    }
+    void registerCMMotionRemover(double invTotalMass) {
+        cmRemoverCount++;
+        cmInvTotalMass = invTotalMass;
+    }
+    void prepareFusedCMMotion();
+    void clearFusedCMVel();
 private:
+    void onPeriodicBoxVectorsUpdated();
+    void uploadDeviceBoxFloat();
+    void syncAtomIndexToHost() const;
+    void syncPosCellOffsetsToHost() const;
+    void syncPosCellOffsetsToDevice();
+    bool tryGpuReorderAtoms();
+    void onMoleculeGroupsUpdated();
+    void initGpuReorder();
+    void clearGpuReorder();
+    struct GpuMoleculeGroup;
     /**
      * Compute a sorted list of device indices in decreasing order of desirability
      */
@@ -608,6 +785,15 @@ private:
     CUfunction clearSixBuffersKernel;
     CUfunction reduceEnergyKernel;
     CUfunction setChargesKernel;
+    CUfunction wrapSingleMoleculeKernel;
+    CUfunction computeMoleculeBinsKernel;
+    CUfunction gatherGroupAtomsKernel;
+    CUfunction scatterGroupAtomsKernel;
+    CUfunction unwrapPositionsKernel;
+    CUfunction mergeFastForceKernel;
+    CUfunction setIntValueKernel;
+    CUfunction clearFusedCMStateKernel;
+    CUfunction calcFusedCMVelKernel;
     void* pinnedBuffer;
     CudaArray posq;
     CudaArray posqCorrection;
@@ -617,7 +803,15 @@ private:
     CudaArray energySum;
     CudaArray energyParamDerivBuffer;
     CudaArray atomIndexDevice;
+    CudaArray posCellOffsetsDevice;
     CudaArray chargeBuffer;
+    CudaArray reorderPosqScratch;
+    CudaArray reorderPosqCorrScratch;
+    CudaArray reorderVelmScratch;
+    CudaArray reorderAtomIndexScratch;
+    CudaArray reorderCellOffsetsScratch;
+    std::vector<GpuMoleculeGroup*> gpuMoleculeGroups;
+    bool gpuReorderInitialized, hasNonZeroCellOffsets;
     std::vector<std::string> energyParamDerivNames;
     std::map<std::string, double> energyParamDerivWorkspace;
     std::vector<CUdeviceptr> autoclearBuffers;
@@ -627,6 +821,43 @@ private:
     CudaBondedUtilities* bonded;
     CudaNonbondedUtilities* nonbonded;
     Kernel compilerKernel;
+    CUgraphExec stepGraphExec;
+    CUgraphExec stepGraphExec3, stepGraphExec4, stepGraphExec8, stepGraphExec12, stepGraphExec24;
+    bool stepGraphCapturing, stepGraphDisabled, stepGraphInvalidated, stepGraphBoxIndependent;
+    int stepGraphForceGroups;
+    double4 graphBoxVecX, graphBoxVecY, graphBoxVecZ;
+    CUgraphExec forceEnergyGraphExec;
+    bool feGraphCapturing, feGraphDisabled, feGraphInvalidated, feGraphBoxIndependent, feGraphSkipsMerge;
+    int feGraphForceGroups;
+    double feHostC0, feHostC1;
+    void* pinnedEnergySum0;
+    void* pinnedEnergySum1;
+    unsigned int* pinnedBarostatCount0;
+    unsigned int* pinnedBarostatCount1;
+    unsigned int* pinnedAsyncBarostatCounts[2];
+    CUevent asyncBarostatCountEvent[2];
+    bool asyncBarostatCountPending[2];
+    int asyncBarostatSlot;
+    CudaArray deviceBoxFloat;
+    CudaArray deviceBoxDouble;
+    float4* pinnedDeviceBox;
+    double4* pinnedDeviceBoxDouble;
+    int pinnedDeviceBoxSlot;
+    bool useDeviceBox;
+    mutable bool hostBoxDirty;
+    unsigned long long hostBoxVersion;
+    CudaArray fastForce;
+    CudaArray longForceDirty;
+    CudaArray pmeForce;
+    CudaArray cmState;
+    bool useFastForce;
+    bool longForceExternallyUsed;
+    bool forcesCleanForStepGraph;
+    bool stepGraphSkipsForceClear;
+    bool hasZeroMassAtom;
+    int pmeDirectForceClaimCount;
+    int cmRemoverCount;
+    double cmInvTotalMass;
 };
 
 /**

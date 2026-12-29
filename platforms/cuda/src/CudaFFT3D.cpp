@@ -28,7 +28,8 @@
 using namespace OpenMM;
 
 CudaFFT3D::CudaFFT3D(CudaContext& context, int xsize, int ysize, int zsize, bool realToComplex) :
-        context(context), realToComplex(realToComplex), hasInitialized(false) {
+        context(context), lastForwardStream(0), lastBackwardStream(0), realToComplex(realToComplex),
+        hasInitialized(false), hasSetForwardStream(false), hasSetBackwardStream(false) {
     cufftType type1, type2;
     if (realToComplex) {
         if (context.getUseDoublePrecision()) {
@@ -66,8 +67,13 @@ void CudaFFT3D::execFFT(ArrayInterface& in, ArrayInterface& out, bool forward) {
     CUdeviceptr in2 = context.unwrap(in).getDevicePointer();
     CUdeviceptr out2 = context.unwrap(out).getDevicePointer();
     cufftResult result;
+    CUstream stream = context.getCurrentStream();
     if (forward) {
-        cufftSetStream(fftForward, context.getCurrentStream());
+        if (!hasSetForwardStream || stream != lastForwardStream) {
+            cufftSetStream(fftForward, stream);
+            lastForwardStream = stream;
+            hasSetForwardStream = true;
+        }
         if (realToComplex) {
             if (context.getUseDoublePrecision())
                 result = cufftExecD2Z(fftForward, (double*) in2, (double2*) out2);
@@ -82,7 +88,11 @@ void CudaFFT3D::execFFT(ArrayInterface& in, ArrayInterface& out, bool forward) {
         }
     }
     else {
-        cufftSetStream(fftBackward, context.getCurrentStream());
+        if (!hasSetBackwardStream || stream != lastBackwardStream) {
+            cufftSetStream(fftBackward, stream);
+            lastBackwardStream = stream;
+            hasSetBackwardStream = true;
+        }
         if (realToComplex) {
             if (context.getUseDoublePrecision())
                 result = cufftExecZ2D(fftBackward, (double2*) in2, (double*) out2);

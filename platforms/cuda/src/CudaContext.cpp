@@ -85,7 +85,20 @@ bool CudaContext::hasInitializedCuda = false;
 
 CudaContext::CudaContext(const System& system, int deviceIndex, bool useBlockingSync, const string& precision, const string& tempDir, CudaPlatform::PlatformData& platformData,
         CudaContext* originalContext) : ComputeContext(system), platformData(platformData), contextIsValid(false), hasAssignedPosqCharges(false),
-        pinnedBuffer(NULL), integration(NULL), expression(NULL), bonded(NULL), nonbonded(NULL), useBlockingSync(useBlockingSync) {
+        pinnedBuffer(NULL), integration(NULL), expression(NULL), bonded(NULL), nonbonded(NULL), useBlockingSync(useBlockingSync),
+        gpuReorderInitialized(false), hasNonZeroCellOffsets(false),
+        stepGraphExec(NULL), stepGraphExec3(NULL), stepGraphExec4(NULL), stepGraphExec8(NULL), stepGraphExec12(NULL), stepGraphExec24(NULL),
+        stepGraphCapturing(false), stepGraphDisabled(false), stepGraphInvalidated(true), stepGraphBoxIndependent(false), stepGraphForceGroups(0),
+        forceEnergyGraphExec(NULL), feGraphCapturing(false), feGraphDisabled(false), feGraphInvalidated(true), feGraphBoxIndependent(false), feGraphSkipsMerge(false), feGraphForceGroups(0),
+        feHostC0(0.0), feHostC1(0.0), pinnedEnergySum0(NULL), pinnedEnergySum1(NULL), pinnedBarostatCount0(NULL), pinnedBarostatCount1(NULL),
+        asyncBarostatSlot(0),
+        pinnedDeviceBox(NULL), pinnedDeviceBoxDouble(NULL), pinnedDeviceBoxSlot(0), useDeviceBox(false), hostBoxDirty(false), hostBoxVersion(0), useFastForce(false), longForceExternallyUsed(false), forcesCleanForStepGraph(false), stepGraphSkipsForceClear(false), hasZeroMassAtom(false), pmeDirectForceClaimCount(0), cmRemoverCount(0), cmInvTotalMass(0.0) {
+    pinnedAsyncBarostatCounts[0] = pinnedAsyncBarostatCounts[1] = NULL;
+    asyncBarostatCountEvent[0] = asyncBarostatCountEvent[1] = NULL;
+    asyncBarostatCountPending[0] = asyncBarostatCountPending[1] = false;
+    graphBoxVecX = make_double4(0, 0, 0, 0);
+    graphBoxVecY = make_double4(0, 0, 0, 0);
+    graphBoxVecZ = make_double4(0, 0, 0, 0);
     int cudaDriverVersion;
     cuDriverGetVersion(&cudaDriverVersion);
     if (!hasInitializedCuda) {
@@ -206,7 +219,7 @@ CudaContext::CudaContext(const System& system, int deviceIndex, bool useBlocking
             CHECK_RESULT(cuCtxEnablePeerAccess(platformData.contexts[0]->getContext(), 0));
         }
     }
-    defaultQueue = shared_ptr<ComputeQueueImpl>(new CudaQueue(0));
+    defaultQueue = shared_ptr<ComputeQueueImpl>(CudaQueue::createWithFlags(CU_STREAM_DEFAULT));
     currentQueue = defaultQueue;
     numAtoms = system.getNumParticles();
     paddedNumAtoms = TileSize*((numAtoms+TileSize-1)/TileSize);
@@ -259,6 +272,7 @@ CudaContext::CudaContext(const System& system, int deviceIndex, bool useBlocking
     }
     force.initialize<long long>(*this, paddedNumAtoms*3, "force");
     posCellOffsets.resize(paddedNumAtoms, mm_int4(0, 0, 0, 0));
+    posCellOffsetsDevice.initialize<int4>(*this, paddedNumAtoms, "posCellOffsets");
     atomIndexDevice.initialize<int>(*this, paddedNumAtoms, "atomIndex");
     atomIndex.resize(paddedNumAtoms);
     for (int i = 0; i < paddedNumAtoms; ++i)
@@ -276,6 +290,15 @@ CudaContext::CudaContext(const System& system, int deviceIndex, bool useBlocking
     clearSixBuffersKernel = getKernel(utilities, "clearSixBuffers");
     reduceEnergyKernel = getKernel(utilities, "reduceEnergy");
     setChargesKernel = getKernel(utilities, "setCharges");
+    wrapSingleMoleculeKernel = getKernel(utilities, "wrapSingleMolecule");
+    computeMoleculeBinsKernel = getKernel(utilities, "computeMoleculeBinsAndWrap");
+    gatherGroupAtomsKernel = getKernel(utilities, "gatherGroupAtoms");
+    scatterGroupAtomsKernel = getKernel(utilities, "scatterGroupAtoms");
+    unwrapPositionsKernel = getKernel(utilities, "unwrapPositions");
+    mergeFastForceKernel = getKernel(utilities, "mergeFastForce");
+    setIntValueKernel = getKernel(utilities, "setIntValue");
+    clearFusedCMStateKernel = getKernel(utilities, "clearFusedCMState");
+    calcFusedCMVelKernel = getKernel(utilities, "calcFusedCMVel");
 
     // Set defines based on the requested precision.
 
@@ -360,15 +383,45 @@ CudaContext::CudaContext(const System& system, int deviceIndex, bool useBlocking
 
     // Create utilities objects.
 
+    useDeviceBox = (!useDoublePrecision && !boxIsTriclinic);
+    if (useDeviceBox) {
+        deviceBoxFloat.initialize<float4>(*this, 8, "deviceBoxFloat");
+        deviceBoxDouble.initialize<double4>(*this, 4, "deviceBoxDouble");
+        CHECK_RESULT(cuMemHostAlloc((void**)&pinnedDeviceBox, 64*sizeof(float4), 0));
+        CHECK_RESULT(cuMemHostAlloc((void**)&pinnedDeviceBoxDouble, 32*sizeof(double4), 0));
+        pinnedDeviceBoxSlot = 0;
+        setPeriodicBoxVectors(boxVectors[0], boxVectors[1], boxVectors[2]);
+    }
+    useFastForce = !useDoublePrecision;
+    hasZeroMassAtom = false;
+    for (int i = 0; i < numAtoms; i++)
+        if (system.getParticleMass(i) == 0.0) {
+            hasZeroMassAtom = true;
+            break;
+        }
+    if (useFastForce) {
+        fastForce.initialize<int>(*this, 3*paddedNumAtoms, "fastForce");
+        longForceDirty.initialize<int>(*this, 1, "longForceDirty");
+        pmeForce.initialize<float4>(*this, paddedNumAtoms, "pmeForce");
+        cmState.initialize<double4>(*this, 2, "cmState");
+        clearBuffer(fastForce);
+        clearBuffer(longForceDirty);
+        clearBuffer(pmeForce);
+        clearBuffer(cmState);
+    }
     bonded = new CudaBondedUtilities(*this);
     nonbonded = new CudaNonbondedUtilities(*this);
     integration = new CudaIntegrationUtilities(*this, system);
     expression = new CudaExpressionUtilities(*this);
     clearBuffer(posq);
+    clearBuffer(posCellOffsetsDevice);
+    devicePosCellOffsetsDirty = false;
+    hasNonZeroCellOffsets = false;
 }
 
 CudaContext::~CudaContext() {
     pushAsCurrent();
+    clearGpuReorder();
     for (auto force : forces)
         delete force;
     for (auto listener : reorderListeners)
@@ -379,6 +432,24 @@ CudaContext::~CudaContext() {
         delete computation;
     if (pinnedBuffer != NULL)
         cuMemFreeHost(pinnedBuffer);
+    if (pinnedDeviceBox != NULL)
+        cuMemFreeHost(pinnedDeviceBox);
+    if (pinnedDeviceBoxDouble != NULL)
+        cuMemFreeHost(pinnedDeviceBoxDouble);
+    if (pinnedEnergySum0 != NULL)
+        cuMemFreeHost(pinnedEnergySum0);
+    if (pinnedEnergySum1 != NULL)
+        cuMemFreeHost(pinnedEnergySum1);
+    if (pinnedBarostatCount0 != NULL)
+        cuMemFreeHost(pinnedBarostatCount0);
+    if (pinnedBarostatCount1 != NULL)
+        cuMemFreeHost(pinnedBarostatCount1);
+    for (int s = 0; s < 2; s++) {
+        if (pinnedAsyncBarostatCounts[s] != NULL)
+            cuMemFreeHost(pinnedAsyncBarostatCounts[s]);
+        if (asyncBarostatCountEvent[s] != NULL)
+            cuEventDestroy(asyncBarostatCountEvent[s]);
+    }
     if (integration != NULL)
         delete integration;
     if (expression != NULL)
@@ -387,6 +458,36 @@ CudaContext::~CudaContext() {
         delete bonded;
     if (nonbonded != NULL)
         delete nonbonded;
+    if (stepGraphExec != NULL) {
+        cuGraphExecDestroy(stepGraphExec);
+        stepGraphExec = NULL;
+    }
+    if (stepGraphExec3 != NULL) {
+        cuGraphExecDestroy(stepGraphExec3);
+        stepGraphExec3 = NULL;
+    }
+    if (stepGraphExec4 != NULL) {
+        cuGraphExecDestroy(stepGraphExec4);
+        stepGraphExec4 = NULL;
+    }
+    if (stepGraphExec8 != NULL) {
+        cuGraphExecDestroy(stepGraphExec8);
+        stepGraphExec8 = NULL;
+    }
+    if (stepGraphExec12 != NULL) {
+        cuGraphExecDestroy(stepGraphExec12);
+        stepGraphExec12 = NULL;
+    }
+    if (stepGraphExec24 != NULL) {
+        cuGraphExecDestroy(stepGraphExec24);
+        stepGraphExec24 = NULL;
+    }
+    if (forceEnergyGraphExec != NULL) {
+        cuGraphExecDestroy(forceEnergyGraphExec);
+        forceEnergyGraphExec = NULL;
+    }
+    currentQueue.reset();
+    defaultQueue.reset();
     if (contextIsValid && !isLinkedContext)
         cuProfilerStop();
     popAsCurrent();
@@ -430,7 +531,10 @@ void CudaContext::initialize() {
     velm.upload(pinnedBuffer);
     bonded->initialize(system);
     addAutoclearBuffer(force.getDevicePointer(), force.getSize()*force.getElementSize());
-    addAutoclearBuffer(energyBuffer.getDevicePointer(), energyBuffer.getSize()*energyBuffer.getElementSize());
+    if (hasFastForce()) {
+        addAutoclearBuffer(fastForce);
+        addAutoclearBuffer(pmeForce);
+    }
     int numEnergyParamDerivs = energyParamDerivNames.size();
     if (numEnergyParamDerivs > 0) {
         if (useDoublePrecision || useMixedPrecision)
@@ -441,6 +545,14 @@ void CudaContext::initialize() {
     }
     findMoleculeGroups();
     nonbonded->initialize(system);
+    CHECK_RESULT(cuMemHostAlloc(&pinnedEnergySum0, energySum.getSize()*energySum.getElementSize(), 0));
+    CHECK_RESULT(cuMemHostAlloc(&pinnedEnergySum1, energySum.getSize()*energySum.getElementSize(), 0));
+    CHECK_RESULT(cuMemHostAlloc((void**)&pinnedBarostatCount0, 2*sizeof(unsigned int), 0));
+    CHECK_RESULT(cuMemHostAlloc((void**)&pinnedBarostatCount1, 2*sizeof(unsigned int), 0));
+    for (int s = 0; s < 2; s++) {
+        CHECK_RESULT(cuMemHostAlloc((void**)&pinnedAsyncBarostatCounts[s], 2*sizeof(unsigned int), 0));
+        CHECK_RESULT(cuEventCreate(&asyncBarostatCountEvent[s], getEventFlags()));
+    }
 }
 
 void CudaContext::initializeContexts() {
@@ -734,7 +846,7 @@ void CudaContext::clearBuffer(ArrayInterface& array) {
 void CudaContext::clearBuffer(CUdeviceptr memory, int size) {
     int words = size/4;
     void* args[] = {&memory, &words};
-    executeKernel(clearBufferKernel, args, words, 128);
+    executeKernel(clearBufferKernel, args, max(1, (words+3)/4), 256);
 }
 
 void CudaContext::addAutoclearBuffer(ArrayInterface& array) {
@@ -747,46 +859,137 @@ void CudaContext::addAutoclearBuffer(CUdeviceptr memory, int size) {
 }
 
 void CudaContext::clearAutoclearBuffers() {
+    clearAutoclearBuffers(true);
+}
+
+bool CudaContext::canSkipStepGraphForceClear() const {
+    return (hasFastForce() && !longForceExternallyUsed && !hasZeroMassAtom &&
+            integration != NULL && !integration->hasVirtualSites() &&
+            integration->canUseFusedLangevinMiddle() && pmeDirectForceClaimCount <= 1);
+}
+
+void CudaContext::ensureForcesCleanForStepGraph() {
+    if (!stepGraphSkipsForceClear || forcesCleanForStepGraph)
+        return;
+    ContextSelector selector(*this);
+    CUdeviceptr b0 = force.getDevicePointer();
+    int s0 = (force.getSize()*force.getElementSize())/4;
+    CUdeviceptr b1 = fastForce.getDevicePointer();
+    int s1 = (fastForce.getSize()*fastForce.getElementSize())/4;
+    CUdeviceptr b2 = pmeForce.getDevicePointer();
+    int s2 = (pmeForce.getSize()*pmeForce.getElementSize())/4;
+    CUdeviceptr b3 = longForceDirty.getDevicePointer();
+    int s3 = 1;
+    void* args[] = {&b0, &s0, &b1, &s1, &b2, &s2, &b3, &s3};
+    int maxWords = max(max(max(s0, s1), s2), s3);
+    executeKernel(clearFourBuffersKernel, args, max(1, (maxWords+3)/4), 256);
+    forcesCleanForStepGraph = true;
+}
+
+void CudaContext::markLongForceDirtyOnDevice() {
+    if (!hasFastForce())
+        return;
+    forcesCleanForStepGraph = false;
+    int one = 1;
+    void* args[] = {&longForceDirty.getDevicePointer(), &one};
+    executeKernel(setIntValueKernel, args, 1, 1);
+}
+
+void CudaContext::mergeFastAndPmeForce() {
+    if (!hasFastForce())
+        return;
+    if (!isCapturingAnyGraph())
+        forcesCleanForStepGraph = false;
+    void* args[] = {&force.getDevicePointer(), &fastForce.getDevicePointer(), &pmeForce.getDevicePointer(), &longForceDirty.getDevicePointer(), &numAtoms, &paddedNumAtoms};
+    executeKernel(mergeFastForceKernel, args, numAtoms, 256);
+}
+
+void CudaContext::prepareFusedCMMotion() {
+    if (!hasFusedCMMotion())
+        return;
+    double activeFlag = 1.0;
+    void* clearArgs[] = {&cmState.getDevicePointer(), &cmInvTotalMass, &activeFlag};
+    executeKernel(clearFusedCMStateKernel, clearArgs, 1, 1);
+    void* calcArgs[] = {&velm.getDevicePointer(), &numAtoms, &cmState.getDevicePointer(), &cmInvTotalMass};
+    executeKernel(calcFusedCMVelKernel, calcArgs, numAtoms, 256);
+}
+
+void CudaContext::clearFusedCMVel() {
+    if (!hasFusedCMMotion())
+        return;
+    double activeFlag = 0.0;
+    void* clearArgs[] = {&cmState.getDevicePointer(), &cmInvTotalMass, &activeFlag};
+    executeKernel(clearFusedCMStateKernel, clearArgs, 1, 1);
+}
+
+void CudaContext::clearAutoclearBuffers(bool includeEnergy) {
+    vector<CUdeviceptr> bufs;
+    vector<int> sizes;
+    const bool skipForce = (stepGraphCapturing && stepGraphSkipsForceClear);
+    const CUdeviceptr forcePtr = force.getDevicePointer();
+    const CUdeviceptr fastForcePtr = (hasFastForce() ? fastForce.getDevicePointer() : 0);
+    const CUdeviceptr pmeForcePtr = (hasFastForce() ? pmeForce.getDevicePointer() : 0);
+    bufs.reserve(autoclearBuffers.size() + 2);
+    sizes.reserve(autoclearBufferSizes.size() + 2);
+    for (size_t i = 0; i < autoclearBuffers.size(); i++) {
+        if (skipForce && (autoclearBuffers[i] == forcePtr || autoclearBuffers[i] == fastForcePtr || autoclearBuffers[i] == pmeForcePtr))
+            continue;
+        bufs.push_back(autoclearBuffers[i]);
+        sizes.push_back(autoclearBufferSizes[i]);
+    }
+    if (!skipForce && hasFastForce()) {
+        bufs.push_back(longForceDirty.getDevicePointer());
+        sizes.push_back(1);
+    }
+    if (includeEnergy && energyBuffer.isInitialized()) {
+        bufs.push_back(energyBuffer.getDevicePointer());
+        sizes.push_back((energyBuffer.getSize()*energyBuffer.getElementSize())/4);
+    }
     int base = 0;
-    int total = autoclearBufferSizes.size();
+    int total = sizes.size();
     while (total-base >= 6) {
-        void* args[] = {&autoclearBuffers[base], &autoclearBufferSizes[base],
-                        &autoclearBuffers[base+1], &autoclearBufferSizes[base+1],
-                        &autoclearBuffers[base+2], &autoclearBufferSizes[base+2],
-                        &autoclearBuffers[base+3], &autoclearBufferSizes[base+3],
-                        &autoclearBuffers[base+4], &autoclearBufferSizes[base+4],
-                        &autoclearBuffers[base+5], &autoclearBufferSizes[base+5]};
-        executeKernel(clearSixBuffersKernel, args, max(max(max(max(max(autoclearBufferSizes[base], autoclearBufferSizes[base+1]), autoclearBufferSizes[base+2]), autoclearBufferSizes[base+3]), autoclearBufferSizes[base+4]), autoclearBufferSizes[base+5]), 128);
+        void* args[] = {&bufs[base], &sizes[base],
+                        &bufs[base+1], &sizes[base+1],
+                        &bufs[base+2], &sizes[base+2],
+                        &bufs[base+3], &sizes[base+3],
+                        &bufs[base+4], &sizes[base+4],
+                        &bufs[base+5], &sizes[base+5]};
+        int maxWords = max(max(max(max(max(sizes[base], sizes[base+1]), sizes[base+2]), sizes[base+3]), sizes[base+4]), sizes[base+5]);
+        executeKernel(clearSixBuffersKernel, args, max(1, (maxWords+3)/4), 256);
         base += 6;
     }
     if (total-base == 5) {
-        void* args[] = {&autoclearBuffers[base], &autoclearBufferSizes[base],
-                        &autoclearBuffers[base+1], &autoclearBufferSizes[base+1],
-                        &autoclearBuffers[base+2], &autoclearBufferSizes[base+2],
-                        &autoclearBuffers[base+3], &autoclearBufferSizes[base+3],
-                        &autoclearBuffers[base+4], &autoclearBufferSizes[base+4]};
-        executeKernel(clearFiveBuffersKernel, args, max(max(max(max(autoclearBufferSizes[base], autoclearBufferSizes[base+1]), autoclearBufferSizes[base+2]), autoclearBufferSizes[base+3]), autoclearBufferSizes[base+4]), 128);
+        void* args[] = {&bufs[base], &sizes[base],
+                        &bufs[base+1], &sizes[base+1],
+                        &bufs[base+2], &sizes[base+2],
+                        &bufs[base+3], &sizes[base+3],
+                        &bufs[base+4], &sizes[base+4]};
+        int maxWords = max(max(max(max(sizes[base], sizes[base+1]), sizes[base+2]), sizes[base+3]), sizes[base+4]);
+        executeKernel(clearFiveBuffersKernel, args, max(1, (maxWords+3)/4), 256);
     }
     else if (total-base == 4) {
-        void* args[] = {&autoclearBuffers[base], &autoclearBufferSizes[base],
-                        &autoclearBuffers[base+1], &autoclearBufferSizes[base+1],
-                        &autoclearBuffers[base+2], &autoclearBufferSizes[base+2],
-                        &autoclearBuffers[base+3], &autoclearBufferSizes[base+3]};
-        executeKernel(clearFourBuffersKernel, args, max(max(max(autoclearBufferSizes[base], autoclearBufferSizes[base+1]), autoclearBufferSizes[base+2]), autoclearBufferSizes[base+3]), 128);
+        void* args[] = {&bufs[base], &sizes[base],
+                        &bufs[base+1], &sizes[base+1],
+                        &bufs[base+2], &sizes[base+2],
+                        &bufs[base+3], &sizes[base+3]};
+        int maxWords = max(max(max(sizes[base], sizes[base+1]), sizes[base+2]), sizes[base+3]);
+        executeKernel(clearFourBuffersKernel, args, max(1, (maxWords+3)/4), 256);
     }
     else if (total-base == 3) {
-        void* args[] = {&autoclearBuffers[base], &autoclearBufferSizes[base],
-                        &autoclearBuffers[base+1], &autoclearBufferSizes[base+1],
-                        &autoclearBuffers[base+2], &autoclearBufferSizes[base+2]};
-        executeKernel(clearThreeBuffersKernel, args, max(max(autoclearBufferSizes[base], autoclearBufferSizes[base+1]), autoclearBufferSizes[base+2]), 128);
+        void* args[] = {&bufs[base], &sizes[base],
+                        &bufs[base+1], &sizes[base+1],
+                        &bufs[base+2], &sizes[base+2]};
+        int maxWords = max(max(sizes[base], sizes[base+1]), sizes[base+2]);
+        executeKernel(clearThreeBuffersKernel, args, max(1, (maxWords+3)/4), 256);
     }
     else if (total-base == 2) {
-        void* args[] = {&autoclearBuffers[base], &autoclearBufferSizes[base],
-                        &autoclearBuffers[base+1], &autoclearBufferSizes[base+1]};
-        executeKernel(clearTwoBuffersKernel, args, max(autoclearBufferSizes[base], autoclearBufferSizes[base+1]), 128);
+        void* args[] = {&bufs[base], &sizes[base],
+                        &bufs[base+1], &sizes[base+1]};
+        int maxWords = max(sizes[base], sizes[base+1]);
+        executeKernel(clearTwoBuffersKernel, args, max(1, (maxWords+3)/4), 256);
     }
     else if (total-base == 1) {
-        clearBuffer(autoclearBuffers[base], autoclearBufferSizes[base]*4);
+        clearBuffer(bufs[base], sizes[base]*4);
     }
 }
 
@@ -795,6 +998,8 @@ double CudaContext::reduceEnergy() {
     int workGroupSize  = 512;
     void* args[] = {&energyBuffer.getDevicePointer(), &energySum.getDevicePointer(), &bufferSize, &workGroupSize};
     executeKernel(reduceEnergyKernel, args, workGroupSize*energySum.getSize(), workGroupSize, workGroupSize*energyBuffer.getElementSize());
+    if (feGraphCapturing)
+        return 0.0;
     energySum.download(pinnedBuffer);
     double result = 0;
     if (getUseDoublePrecision() || getUseMixedPrecision()) {
@@ -881,4 +1086,736 @@ unsigned int CudaContext::getEventFlags() {
     if (useBlockingSync)
         flags += CU_EVENT_BLOCKING_SYNC;
     return flags;
+}
+
+void CudaContext::onPeriodicBoxVectorsUpdated() {
+    if (useDeviceBox && deviceBoxFloat.isInitialized())
+        uploadDeviceBoxFloat();
+    if (!useDeviceBox || (stepGraphExec != NULL && !stepGraphBoxIndependent))
+        forceNextStepNoGraph = true;
+}
+
+void CudaContext::uploadDeviceBoxFloat() {
+    if (!useDeviceBox || !deviceBoxFloat.isInitialized() || pinnedDeviceBox == NULL)
+        return;
+    ContextSelector selector(*this);
+    int slot = pinnedDeviceBoxSlot;
+    pinnedDeviceBoxSlot = (pinnedDeviceBoxSlot + 1) & 7;
+    float4* dst = pinnedDeviceBox + slot * 8;
+    dst[0] = periodicBoxSizeFloat;
+    dst[1] = invPeriodicBoxSizeFloat;
+    dst[2] = periodicBoxVecXFloat;
+    dst[3] = periodicBoxVecYFloat;
+    dst[4] = periodicBoxVecZFloat;
+    double det = periodicBoxVecX.x * periodicBoxVecY.y * periodicBoxVecZ.z;
+    double scale = (det != 0.0 ? 1.0 / det : 0.0);
+    dst[5] = make_float4((float)(periodicBoxVecY.y * periodicBoxVecZ.z * scale), 0.0f, 0.0f, 0.0f);
+    dst[6] = make_float4((float)(-periodicBoxVecY.x * periodicBoxVecZ.z * scale), (float)(periodicBoxVecX.x * periodicBoxVecZ.z * scale), 0.0f, 0.0f);
+    dst[7] = make_float4((float)((periodicBoxVecY.x * periodicBoxVecZ.y - periodicBoxVecY.y * periodicBoxVecZ.x) * scale),
+                         (float)(-periodicBoxVecX.x * periodicBoxVecZ.y * scale),
+                         (float)(periodicBoxVecX.x * periodicBoxVecY.y * scale), 0.0f);
+    CUstream stream = (defaultQueue != NULL ? static_pointer_cast<CudaQueue>(defaultQueue)->getStream() : getCurrentStream());
+    CHECK_RESULT2(cuMemcpyHtoDAsync(deviceBoxFloat.getDevicePointer(), dst, 8*sizeof(float4), stream), "Error uploading device box vectors");
+    if (deviceBoxDouble.isInitialized() && pinnedDeviceBoxDouble != NULL) {
+        double4* ddst = pinnedDeviceBoxDouble + slot * 4;
+        ddst[0] = periodicBoxVecX;
+        ddst[1] = periodicBoxVecY;
+        ddst[2] = periodicBoxVecZ;
+        ddst[3] = invPeriodicBoxSize;
+        CHECK_RESULT2(cuMemcpyHtoDAsync(deviceBoxDouble.getDevicePointer(), ddst, 4*sizeof(double4), stream), "Error uploading device box double vectors");
+    }
+}
+
+bool CudaContext::supportsStepGraph() const {
+    return (platformData.contexts.size() == 1 && !stepGraphDisabled && !isLinkedContext);
+}
+
+bool CudaContext::hasValidStepGraph(int groups) const {
+    if (stepGraphExec == NULL || stepGraphInvalidated || stepGraphForceGroups != groups)
+        return false;
+    if (stepGraphSkipsForceClear != canSkipStepGraphForceClear())
+        return false;
+    if (stepGraphBoxIndependent)
+        return true;
+    return (periodicBoxVecX.x == graphBoxVecX.x && periodicBoxVecX.y == graphBoxVecX.y && periodicBoxVecX.z == graphBoxVecX.z &&
+            periodicBoxVecY.x == graphBoxVecY.x && periodicBoxVecY.y == graphBoxVecY.y && periodicBoxVecY.z == graphBoxVecY.z &&
+            periodicBoxVecZ.x == graphBoxVecZ.x && periodicBoxVecZ.y == graphBoxVecZ.y && periodicBoxVecZ.z == graphBoxVecZ.z);
+}
+
+bool CudaContext::beginStepGraphCapture(int groups) {
+    if (!supportsStepGraph())
+        return false;
+    ContextSelector selector(*this);
+    CUresult r = cuStreamBeginCapture(getCurrentStream(), CU_STREAM_CAPTURE_MODE_THREAD_LOCAL);
+    if (r != CUDA_SUCCESS) {
+        stepGraphDisabled = true;
+        return false;
+    }
+    stepGraphCapturing = true;
+    stepGraphForceGroups = groups;
+    stepGraphBoxIndependent = useDeviceBox;
+    stepGraphSkipsForceClear = canSkipStepGraphForceClear();
+    return true;
+}
+
+bool CudaContext::endStepGraphCapture() {
+    ContextSelector selector(*this);
+    stepGraphCapturing = false;
+    CUgraph graph = NULL;
+    CUresult r = cuStreamEndCapture(getCurrentStream(), &graph);
+    if (r != CUDA_SUCCESS || graph == NULL) {
+        stepGraphDisabled = true;
+        return false;
+    }
+    auto destroyMultiGraphs = [&]() {
+        if (stepGraphExec3 != NULL) { cuGraphExecDestroy(stepGraphExec3); stepGraphExec3 = NULL; }
+        if (stepGraphExec4 != NULL) { cuGraphExecDestroy(stepGraphExec4); stepGraphExec4 = NULL; }
+        if (stepGraphExec8 != NULL) { cuGraphExecDestroy(stepGraphExec8); stepGraphExec8 = NULL; }
+        if (stepGraphExec12 != NULL) { cuGraphExecDestroy(stepGraphExec12); stepGraphExec12 = NULL; }
+        if (stepGraphExec24 != NULL) { cuGraphExecDestroy(stepGraphExec24); stepGraphExec24 = NULL; }
+    };
+    auto buildChainedExec = [&](int n) -> CUgraphExec {
+        CUgraph chained = NULL;
+        if (cuGraphCreate(&chained, 0) != CUDA_SUCCESS)
+            return NULL;
+        CUgraphNode prev = NULL;
+        for (int i = 0; i < n; i++) {
+            CUgraphNode node = NULL;
+            CUresult cr = cuGraphAddChildGraphNode(&node, chained, (prev != NULL ? &prev : NULL), (prev != NULL ? 1 : 0), graph);
+            if (cr != CUDA_SUCCESS) {
+                cuGraphDestroy(chained);
+                return NULL;
+            }
+            prev = node;
+        }
+        CUgraphExec exec = NULL;
+        CUresult ir = cuGraphInstantiateWithFlags(&exec, chained, 0);
+        cuGraphDestroy(chained);
+        if (ir != CUDA_SUCCESS)
+            return NULL;
+        return exec;
+    };
+    bool updated = false;
+    if (stepGraphExec != NULL && !stepGraphInvalidated && !stepGraphBoxIndependent) {
+        CUgraphExecUpdateResultInfo updateInfo = {};
+        CUresult ur = cuGraphExecUpdate(stepGraphExec, graph, &updateInfo);
+        if (ur == CUDA_SUCCESS && updateInfo.result == CU_GRAPH_EXEC_UPDATE_SUCCESS)
+            updated = true;
+    }
+    if (!updated) {
+        destroyMultiGraphs();
+        if (stepGraphExec != NULL) {
+            cuGraphExecDestroy(stepGraphExec);
+            stepGraphExec = NULL;
+        }
+        CUresult ir = cuGraphInstantiateWithFlags(&stepGraphExec, graph, 0);
+        if (ir != CUDA_SUCCESS) {
+            cuGraphDestroy(graph);
+            stepGraphDisabled = true;
+            return false;
+        }
+        if (stepGraphBoxIndependent) {
+            stepGraphExec3 = buildChainedExec(3);
+            stepGraphExec4 = buildChainedExec(4);
+            stepGraphExec8 = buildChainedExec(8);
+            stepGraphExec12 = buildChainedExec(12);
+            stepGraphExec24 = buildChainedExec(24);
+        }
+    }
+    else {
+        destroyMultiGraphs();
+    }
+    cuGraphDestroy(graph);
+    stepGraphInvalidated = false;
+    graphBoxVecX = periodicBoxVecX;
+    graphBoxVecY = periodicBoxVecY;
+    graphBoxVecZ = periodicBoxVecZ;
+    return true;
+}
+
+void CudaContext::launchStepGraph(int count) {
+    ContextSelector selector(*this);
+    ensureForcesCleanForStepGraph();
+    CUstream stream = getCurrentStream();
+    int rem = count;
+    if (rem >= 16 && stepGraphExec != NULL && stepGraphExec3 != NULL && stepGraphExec8 != NULL && stepGraphExec12 != NULL) {
+        // Kick off a 1-step graph immediately so the GPU starts running while the CPU submits larger chunks.
+        CUresult r = cuGraphLaunch(stepGraphExec, stream);
+        if (r != CUDA_SUCCESS)
+            throw OpenMMException("Error launching CUDA step graph: "+getErrorString(r));
+        rem -= 1;
+        if (rem >= 3) {
+            r = cuGraphLaunch(stepGraphExec3, stream);
+            if (r != CUDA_SUCCESS)
+                throw OpenMMException("Error launching 3-step CUDA graph: "+getErrorString(r));
+            rem -= 3;
+        }
+        if (rem >= 8) {
+            r = cuGraphLaunch(stepGraphExec8, stream);
+            if (r != CUDA_SUCCESS)
+                throw OpenMMException("Error launching 8-step CUDA graph: "+getErrorString(r));
+            rem -= 8;
+        }
+        while (rem >= 12) {
+            r = cuGraphLaunch(stepGraphExec12, stream);
+            if (r != CUDA_SUCCESS)
+                throw OpenMMException("Error launching 12-step CUDA graph: "+getErrorString(r));
+            rem -= 12;
+        }
+    }
+    while (rem >= 24 && stepGraphExec24 != NULL) {
+        CUresult r = cuGraphLaunch(stepGraphExec24, stream);
+        if (r != CUDA_SUCCESS)
+            throw OpenMMException("Error launching 24-step CUDA graph: "+getErrorString(r));
+        rem -= 24;
+    }
+    while (rem >= 12 && stepGraphExec12 != NULL) {
+        CUresult r = cuGraphLaunch(stepGraphExec12, stream);
+        if (r != CUDA_SUCCESS)
+            throw OpenMMException("Error launching 12-step CUDA graph: "+getErrorString(r));
+        rem -= 12;
+    }
+    while (rem >= 8 && stepGraphExec8 != NULL) {
+        CUresult r = cuGraphLaunch(stepGraphExec8, stream);
+        if (r != CUDA_SUCCESS)
+            throw OpenMMException("Error launching 8-step CUDA graph: "+getErrorString(r));
+        rem -= 8;
+    }
+    while (rem >= 4 && stepGraphExec4 != NULL) {
+        CUresult r = cuGraphLaunch(stepGraphExec4, stream);
+        if (r != CUDA_SUCCESS)
+            throw OpenMMException("Error launching 4-step CUDA graph: "+getErrorString(r));
+        rem -= 4;
+    }
+    while (rem >= 3 && stepGraphExec3 != NULL) {
+        CUresult r = cuGraphLaunch(stepGraphExec3, stream);
+        if (r != CUDA_SUCCESS)
+            throw OpenMMException("Error launching 3-step CUDA graph: "+getErrorString(r));
+        rem -= 3;
+    }
+    while (rem > 0) {
+        CUresult r = cuGraphLaunch(stepGraphExec, stream);
+        if (r != CUDA_SUCCESS)
+            throw OpenMMException("Error launching CUDA step graph: "+getErrorString(r));
+        rem--;
+    }
+    if (stepGraphSkipsForceClear)
+        forcesCleanForStepGraph = true;
+}
+
+int CudaContext::getMaxGraphBatchSteps() const {
+    if (!supportsStepGraph() || atomsWereReordered || forceNextReorder || forceNextStepNoGraph)
+        return 0;
+    if (nonbonded != NULL && (!nonbonded->isBoxSizeValid() || nonbonded->getForceRebuildNeighborList()))
+        return 0;
+    int maxSteps = 250 - stepsSinceReorder;
+    if (nonbonded != NULL && nonbonded->getUseNeighborList())
+        maxSteps = min(maxSteps, nonbonded->getStepsUntilCountCheck());
+    if (pmeStepsToSortPtr != NULL)
+        maxSteps = min(maxSteps, *pmeStepsToSortPtr);
+    return max(0, maxSteps);
+}
+
+bool CudaContext::supportsForceEnergyGraph() const {
+    return (platformData.contexts.size() == 1 && !feGraphDisabled && !isLinkedContext && useDeviceBox && energyParamDerivNames.empty());
+}
+
+bool CudaContext::hasValidForceEnergyGraph(int groups, bool skipMerge) const {
+    bool wantSkip = (skipMerge && canSkipStepGraphForceClear());
+    return (forceEnergyGraphExec != NULL && !feGraphInvalidated && feGraphBoxIndependent && feGraphForceGroups == groups && feGraphSkipsMerge == wantSkip);
+}
+
+bool CudaContext::beginForceEnergyGraphCapture(int groups, bool skipMerge) {
+    if (!supportsForceEnergyGraph() || atomsWereReordered || forceNextReorder)
+        return false;
+    if (nonbonded != NULL && (!nonbonded->isBoxSizeValid() || nonbonded->getForceRebuildNeighborList()))
+        return false;
+    if (hostBoxDirty)
+        syncHostBoxFromDevice();
+    ContextSelector selector(*this);
+    CUresult r = cuStreamBeginCapture(getCurrentStream(), CU_STREAM_CAPTURE_MODE_THREAD_LOCAL);
+    if (r != CUDA_SUCCESS) {
+        feGraphDisabled = true;
+        return false;
+    }
+    feGraphCapturing = true;
+    feGraphForceGroups = groups;
+    feGraphBoxIndependent = useDeviceBox;
+    feGraphSkipsMerge = (skipMerge && canSkipStepGraphForceClear());
+    feHostC0 = 0.0;
+    feHostC1 = 0.0;
+    return true;
+}
+
+bool CudaContext::endForceEnergyGraphCapture(double hostEnergy) {
+    ContextSelector selector(*this);
+    feGraphCapturing = false;
+    CUgraph graph = NULL;
+    CUresult r = cuStreamEndCapture(getCurrentStream(), &graph);
+    if (r != CUDA_SUCCESS || graph == NULL) {
+        feGraphDisabled = true;
+        return false;
+    }
+    double vol = periodicBoxVecX.x * periodicBoxVecY.y * periodicBoxVecZ.z;
+    double expectedHost = feHostC0 + (vol != 0.0 ? feHostC1 / vol : 0.0);
+    if (!feGraphBoxIndependent || !getForcesValid() || fabs(hostEnergy - expectedHost) > 1e-7 * max(1.0, fabs(hostEnergy))) {
+        cuGraphDestroy(graph);
+        feGraphDisabled = true;
+        return false;
+    }
+    if (forceEnergyGraphExec != NULL) {
+        cuGraphExecDestroy(forceEnergyGraphExec);
+        forceEnergyGraphExec = NULL;
+    }
+    CUresult ir = cuGraphInstantiateWithFlags(&forceEnergyGraphExec, graph, 0);
+    cuGraphDestroy(graph);
+    if (ir != CUDA_SUCCESS) {
+        feGraphDisabled = true;
+        return false;
+    }
+    feGraphInvalidated = false;
+    return true;
+}
+
+bool CudaContext::launchForceEnergyGraphAsync(int slot, double& hostEnergyOut) {
+    if (forceEnergyGraphExec == NULL || feGraphInvalidated || !feGraphBoxIndependent)
+        return false;
+    if (nonbonded != NULL && !nonbonded->isBoxSizeValid())
+        return false;
+    if (slot == 0 && (atomsWereReordered || forceNextReorder || (nonbonded != NULL && nonbonded->getForceRebuildNeighborList())))
+        return false;
+    ContextSelector selector(*this);
+    forcesCleanForStepGraph = false;
+    CUstream stream = getCurrentStream();
+    CUresult r = cuGraphLaunch(forceEnergyGraphExec, stream);
+    if (r != CUDA_SUCCESS)
+        throw OpenMMException("Error launching force-energy CUDA graph: "+getErrorString(r));
+    if (nonbonded != NULL)
+        nonbonded->enqueueCountDownload(slot == 0 ? pinnedBarostatCount0 : pinnedBarostatCount1);
+    if (slot == 0)
+        energySum.download(pinnedEnergySum0, false);
+    double vol = periodicBoxVecX.x * periodicBoxVecY.y * periodicBoxVecZ.z;
+    hostEnergyOut = feHostC0 + (vol != 0.0 ? feHostC1 / vol : 0.0);
+    computeForceCount++;
+    return true;
+}
+
+bool CudaContext::finishBarostatForceEnergyAsync(double& initialEnergy, double& finalEnergy, double initialHostEnergy, double finalHostEnergy) {
+    ContextSelector selector(*this);
+    energySum.download(pinnedEnergySum1, true);
+    if (nonbonded != NULL && !nonbonded->checkDownloadedCounts(pinnedBarostatCount0, pinnedBarostatCount1))
+        return false;
+    double e0 = 0.0, e1 = 0.0;
+    int n = energySum.getSize();
+    if (getUseDoublePrecision() || getUseMixedPrecision()) {
+        const double* p0 = (const double*) pinnedEnergySum0;
+        const double* p1 = (const double*) pinnedEnergySum1;
+        for (int i = 0; i < n; i++) {
+            e0 += p0[i];
+            e1 += p1[i];
+        }
+    }
+    else {
+        const float* p0 = (const float*) pinnedEnergySum0;
+        const float* p1 = (const float*) pinnedEnergySum1;
+        for (int i = 0; i < n; i++) {
+            e0 += p0[i];
+            e1 += p1[i];
+        }
+    }
+    initialEnergy = e0 + initialHostEnergy;
+    finalEnergy = e1 + finalHostEnergy;
+    return true;
+}
+
+bool CudaContext::supportsGpuAsyncBarostat() const {
+    return (supportsForceEnergyGraph() && hasDeviceBoxFloat() && hasFastForce() &&
+            !isLongForceExternallyUsed() && !hasZeroMassAtom &&
+            integration != NULL && !integration->hasVirtualSites() &&
+            integration->canUseFusedLangevinMiddle() && pmeDirectForceClaimCount <= 1 &&
+            nonbonded != NULL && nonbonded->getUseNeighborList() && nonbonded->getNumTiles() > 0 &&
+            deviceBoxDouble.isInitialized() && pinnedAsyncBarostatCounts[0] != NULL && asyncBarostatCountEvent[0] != NULL);
+}
+
+ArrayInterface& CudaContext::getNonbondedInteractionCount() {
+    return nonbonded->getInteractionCount();
+}
+
+unsigned int CudaContext::getNonbondedMaxTiles() const {
+    return (nonbonded != NULL ? nonbonded->getMaxTiles() : 0u);
+}
+
+unsigned int CudaContext::getNonbondedMaxSinglePairs() const {
+    return (nonbonded != NULL ? nonbonded->getMaxSinglePairs() : 0u);
+}
+
+double CudaContext::getMinAllowedBoxSize() const {
+    if (nonbonded == NULL || !nonbonded->getUseCutoff() || !nonbonded->getUsePeriodic())
+        return 0.0;
+    return 2.001 * nonbonded->getMaxCutoffDistance();
+}
+
+void CudaContext::syncHostBoxFromDevice() const {
+    if (!hostBoxDirty)
+        return;
+    CudaContext* self = const_cast<CudaContext*>(this);
+    ContextSelector selector(*self);
+    double4 box[4];
+    self->deviceBoxDouble.download(box);
+    self->periodicBoxVecX = box[0];
+    self->periodicBoxVecY = box[1];
+    self->periodicBoxVecZ = box[2];
+    self->periodicBoxVecXFloat = make_float4((float) box[0].x, (float) box[0].y, (float) box[0].z, 0.0f);
+    self->periodicBoxVecYFloat = make_float4((float) box[1].x, (float) box[1].y, (float) box[1].z, 0.0f);
+    self->periodicBoxVecZFloat = make_float4((float) box[2].x, (float) box[2].y, (float) box[2].z, 0.0f);
+    self->periodicBoxSize = make_double4(box[0].x, box[1].y, box[2].z, 0.0);
+    self->invPeriodicBoxSize = make_double4(1.0/box[0].x, 1.0/box[1].y, 1.0/box[2].z, 0.0);
+    self->periodicBoxSizeFloat = make_float4((float) box[0].x, (float) box[1].y, (float) box[2].z, 0.0f);
+    self->invPeriodicBoxSizeFloat = make_float4(1.0f/(float) box[0].x, 1.0f/(float) box[1].y, 1.0f/(float) box[2].z, 0.0f);
+    self->hostBoxDirty = false;
+}
+
+bool CudaContext::checkAsyncBarostatHeadroom() {
+    if (!supportsGpuAsyncBarostat())
+        return false;
+    if (atomsWereReordered || forceNextReorder)
+        return false;
+    int s = asyncBarostatSlot;
+    if (asyncBarostatCountPending[s]) {
+        ContextSelector selector(*this);
+        CHECK_RESULT2(cuEventSynchronize(asyncBarostatCountEvent[s]), "Error synchronizing async barostat count event");
+        asyncBarostatCountPending[s] = false;
+        if (!nonbonded->updateFromAsyncCounts(pinnedAsyncBarostatCounts[s][0], pinnedAsyncBarostatCounts[s][1]))
+            return false;
+    }
+    int o = s ^ 1;
+    if (asyncBarostatCountPending[o]) {
+        ContextSelector selector(*this);
+        if (cuEventQuery(asyncBarostatCountEvent[o]) == CUDA_SUCCESS) {
+            asyncBarostatCountPending[o] = false;
+            if (!nonbonded->updateFromAsyncCounts(pinnedAsyncBarostatCounts[o][0], pinnedAsyncBarostatCounts[o][1]))
+                return false;
+        }
+    }
+    if (atomsWereReordered || forceNextReorder)
+        return false;
+    return nonbonded->hasSafeAsyncHeadroom();
+}
+
+bool CudaContext::launchForceEnergyGraphGpuOnly(int groups) {
+    if (!hasValidForceEnergyGraph(groups, true))
+        return false;
+    ContextSelector selector(*this);
+    forcesCleanForStepGraph = false;
+    CUstream stream = getCurrentStream();
+    CUresult r = cuGraphLaunch(forceEnergyGraphExec, stream);
+    if (r != CUDA_SUCCESS)
+        throw OpenMMException("Error launching GPU-async force-energy CUDA graph: "+getErrorString(r));
+    computeForceCount++;
+    return true;
+}
+
+void CudaContext::enqueueAsyncBarostatCountDownload(ArrayInterface& maxCountsBuf) {
+    ContextSelector selector(*this);
+    int s = asyncBarostatSlot;
+    asyncBarostatSlot = s ^ 1;
+    CudaArray& arr = unwrap(maxCountsBuf);
+    arr.download(pinnedAsyncBarostatCounts[s], false);
+    cuEventRecord(asyncBarostatCountEvent[s], getCurrentStream());
+    asyncBarostatCountPending[s] = true;
+    if (nonbonded != NULL)
+        nonbonded->resetStepsSinceCountCheck();
+}
+
+void CudaContext::advanceGraphBatchCounters(int count, double stepSize) {
+    time += count * stepSize;
+    stepCount += count;
+    computeForceCount += count;
+    stepsSinceReorder += count;
+    atomsWereReordered = false;
+    if (nonbonded != NULL && nonbonded->getUseNeighborList())
+        nonbonded->advanceStepsSinceCountCheck(count);
+    if (pmeStepsToSortPtr != NULL)
+        *pmeStepsToSortPtr -= count;
+}
+
+struct CudaContext::GpuMoleculeGroup {
+    int numMolecules;
+    int numAtomsPerMol;
+    int contiguousAtoms;
+    int singleMolOffset;
+    CudaArray offsets;
+    CudaArray atoms;
+    CudaArray molBins;
+    CudaSort* sorter;
+    GpuMoleculeGroup() : numMolecules(0), numAtomsPerMol(0), contiguousAtoms(1), singleMolOffset(0), sorter(NULL) {}
+    ~GpuMoleculeGroup() {
+        delete sorter;
+    }
+};
+
+namespace {
+class ReorderSortTrait : public ComputeSortImpl::SortTrait {
+    int getDataSize() const { return 8; }
+    int getKeySize() const { return 4; }
+    const char* getDataType() const { return "uint2"; }
+    const char* getKeyType() const { return "unsigned int"; }
+    const char* getMinKey() const { return "0u"; }
+    const char* getMaxKey() const { return "0xffffffffu"; }
+    const char* getMaxValue() const { return "make_uint2(0xffffffffu, 0xffffffffu)"; }
+    const char* getSortKey() const { return "value.x"; }
+};
+}
+
+void CudaContext::syncAtomIndexToHost() const {
+    if (!hostAtomIndexDirty)
+        return;
+    CudaContext* self = const_cast<CudaContext*>(this);
+    ContextSelector selector(*self);
+    self->atomIndexDevice.download(atomIndex);
+    hostAtomIndexDirty = false;
+}
+
+void CudaContext::syncPosCellOffsetsToHost() const {
+    if (!hostPosCellOffsetsDirty)
+        return;
+    CudaContext* self = const_cast<CudaContext*>(this);
+    ContextSelector selector(*self);
+    self->posCellOffsetsDevice.download(posCellOffsets);
+    hostPosCellOffsetsDirty = false;
+}
+
+void CudaContext::syncPosCellOffsetsToDevice() {
+    ContextSelector selector(*this);
+    posCellOffsetsDevice.upload(posCellOffsets);
+    hasNonZeroCellOffsets = true;
+}
+
+void CudaContext::clearPosCellOffsets() {
+    ContextSelector selector(*this);
+    for (auto& offset : posCellOffsets)
+        offset = mm_int4(0, 0, 0, 0);
+    clearBuffer(posCellOffsetsDevice);
+    hostPosCellOffsetsDirty = false;
+    devicePosCellOffsetsDirty = false;
+    hasNonZeroCellOffsets = false;
+}
+
+bool CudaContext::unwrapPositionsOnDevice(const Vec3& a, const Vec3& b, const Vec3& c) {
+    if (devicePosCellOffsetsDirty) {
+        bool anyNonZero = false;
+        for (int i = 0; i < numAtoms; i++) {
+            if (posCellOffsets[i].x != 0 || posCellOffsets[i].y != 0 || posCellOffsets[i].z != 0) {
+                anyNonZero = true;
+                break;
+            }
+        }
+        if (!anyNonZero) {
+            ContextSelector selector(*this);
+            clearBuffer(posCellOffsetsDevice);
+            devicePosCellOffsetsDirty = false;
+            hasNonZeroCellOffsets = false;
+            return false;
+        }
+        syncPosCellOffsetsToDevice();
+        devicePosCellOffsetsDirty = false;
+    }
+    if (!hasNonZeroCellOffsets || numAtoms == 0)
+        return false;
+    ContextSelector selector(*this);
+    double4 boxX = make_double4(a[0], a[1], a[2], 0.0);
+    double4 boxY = make_double4(b[0], b[1], b[2], 0.0);
+    double4 boxZ = make_double4(c[0], c[1], c[2], 0.0);
+    int n = numAtoms;
+    if (useMixedPrecision) {
+        void* args[] = {&posq.getDevicePointer(), &posqCorrection.getDevicePointer(), &posCellOffsetsDevice.getDevicePointer(), &n, &boxX, &boxY, &boxZ};
+        executeKernel(unwrapPositionsKernel, args, n, 256);
+    }
+    else {
+        void* args[] = {&posq.getDevicePointer(), &posCellOffsetsDevice.getDevicePointer(), &n, &boxX, &boxY, &boxZ};
+        executeKernel(unwrapPositionsKernel, args, n, 256);
+    }
+    hostPosCellOffsetsDirty = true;
+    devicePosCellOffsetsDirty = false;
+    hasNonZeroCellOffsets = false;
+    return true;
+}
+
+void CudaContext::onMoleculeGroupsUpdated() {
+    clearGpuReorder();
+}
+
+void CudaContext::clearGpuReorder() {
+    for (GpuMoleculeGroup* g : gpuMoleculeGroups)
+        delete g;
+    gpuMoleculeGroups.clear();
+    gpuReorderInitialized = false;
+}
+
+void CudaContext::initGpuReorder() {
+    clearGpuReorder();
+    int maxGroupAtoms = 0;
+    for (const MoleculeGroup& mol : moleculeGroups) {
+        if (mol.offsets.empty() || mol.atoms.empty())
+            continue;
+        GpuMoleculeGroup* g = new GpuMoleculeGroup();
+        g->numMolecules = (int) mol.offsets.size();
+        g->numAtomsPerMol = (int) mol.atoms.size();
+        g->contiguousAtoms = 1;
+        for (int j = 0; j < g->numAtomsPerMol; j++) {
+            if (mol.atoms[j] != j) {
+                g->contiguousAtoms = 0;
+                break;
+            }
+        }
+        if (!g->contiguousAtoms) {
+            g->atoms.initialize<int>(*this, g->numAtomsPerMol, "reorderGroupAtoms");
+            g->atoms.upload(mol.atoms);
+        }
+        if (g->numMolecules == 1) {
+            g->singleMolOffset = mol.offsets[0];
+        }
+        else {
+            g->offsets.initialize<int>(*this, g->numMolecules, "reorderGroupOffsets");
+            g->offsets.upload(mol.offsets);
+            g->molBins.initialize<uint2>(*this, g->numMolecules, "reorderMolBins");
+            g->sorter = new CudaSort(*this, new ReorderSortTrait(), (unsigned int) g->numMolecules, true);
+            int groupAtoms = g->numMolecules * g->numAtomsPerMol;
+            if (groupAtoms > maxGroupAtoms)
+                maxGroupAtoms = groupAtoms;
+        }
+        gpuMoleculeGroups.push_back(g);
+    }
+    if (maxGroupAtoms > 0) {
+        if (!reorderPosqScratch.isInitialized()) {
+            if (useDoublePrecision) {
+                reorderPosqScratch.initialize<double4>(*this, maxGroupAtoms, "reorderPosqScratch");
+                reorderVelmScratch.initialize<double4>(*this, maxGroupAtoms, "reorderVelmScratch");
+            }
+            else if (useMixedPrecision) {
+                reorderPosqScratch.initialize<float4>(*this, maxGroupAtoms, "reorderPosqScratch");
+                reorderPosqCorrScratch.initialize<float4>(*this, maxGroupAtoms, "reorderPosqCorrScratch");
+                reorderVelmScratch.initialize<double4>(*this, maxGroupAtoms, "reorderVelmScratch");
+            }
+            else {
+                reorderPosqScratch.initialize<float4>(*this, maxGroupAtoms, "reorderPosqScratch");
+                reorderVelmScratch.initialize<float4>(*this, maxGroupAtoms, "reorderVelmScratch");
+            }
+            reorderAtomIndexScratch.initialize<int>(*this, maxGroupAtoms, "reorderAtomIndexScratch");
+            reorderCellOffsetsScratch.initialize<int4>(*this, maxGroupAtoms, "reorderCellOffsetsScratch");
+        }
+        else if (reorderPosqScratch.getSize() < maxGroupAtoms) {
+            reorderPosqScratch.resize(maxGroupAtoms);
+            if (useMixedPrecision)
+                reorderPosqCorrScratch.resize(maxGroupAtoms);
+            reorderVelmScratch.resize(maxGroupAtoms);
+            reorderAtomIndexScratch.resize(maxGroupAtoms);
+            reorderCellOffsetsScratch.resize(maxGroupAtoms);
+        }
+    }
+    gpuReorderInitialized = true;
+}
+
+bool CudaContext::tryGpuReorderAtoms() {
+    if (moleculeGroups.empty() || numAtoms == 0)
+        return false;
+    forcesCleanForStepGraph = false;
+    ContextSelector selector(*this);
+    ensureDevicePosCellOffsetsUpToDate();
+    if (!gpuReorderInitialized)
+        initGpuReorder();
+    double maxBox = max(max(periodicBoxVecX.x, periodicBoxVecY.y), periodicBoxVecZ.z);
+    double maxCutoff = nonbonded->getMaxCutoffDistance();
+    CUdeviceptr nullPtr = 0;
+    int useDevBox = (useDeviceBox && deviceBoxDouble.isInitialized()) ? 1 : 0;
+    CUdeviceptr devBoxPtr = (useDevBox ? deviceBoxDouble.getDevicePointer() : nullPtr);
+    for (GpuMoleculeGroup* g : gpuMoleculeGroups) {
+        CUdeviceptr atomsPtr = (g->contiguousAtoms ? nullPtr : g->atoms.getDevicePointer());
+        if (g->numMolecules == 1) {
+            int baseOffset = g->singleMolOffset;
+            int numMolAtoms = g->numAtomsPerMol;
+            int contiguous = g->contiguousAtoms;
+            if (useMixedPrecision) {
+                void* args[] = {&posq.getDevicePointer(), &posqCorrection.getDevicePointer(), &posCellOffsetsDevice.getDevicePointer(),
+                        &baseOffset, &numMolAtoms, &contiguous, &atomsPtr,
+                        &periodicBoxVecX, &periodicBoxVecY, &periodicBoxVecZ, &invPeriodicBoxSize,
+                        &devBoxPtr, &useDevBox};
+                executeKernel(wrapSingleMoleculeKernel, args, 256, 256);
+            }
+            else {
+                void* args[] = {&posq.getDevicePointer(), &posCellOffsetsDevice.getDevicePointer(),
+                        &baseOffset, &numMolAtoms, &contiguous, &atomsPtr,
+                        &periodicBoxVecX, &periodicBoxVecY, &periodicBoxVecZ, &invPeriodicBoxSize,
+                        &devBoxPtr, &useDevBox};
+                executeKernel(wrapSingleMoleculeKernel, args, 256, 256);
+            }
+        }
+        else {
+            int numMolecules = g->numMolecules;
+            int numMolAtoms = g->numAtomsPerMol;
+            int contiguous = g->contiguousAtoms;
+            int useHilbert = (numMolecules > 5000 || numMolAtoms > 8) ? 1 : 0;
+            double binWidth = (useHilbert ? maxBox / 255.0 : 0.2 * maxCutoff);
+            double invBinWidth = (binWidth > 0.0 ? 1.0 / binWidth : 1.0);
+            int xbins = 1 + (int) (periodicBoxVecX.x * invBinWidth);
+            int ybins = 1 + (int) (periodicBoxVecY.y * invBinWidth);
+            if (useMixedPrecision) {
+                void* binArgs[] = {&posq.getDevicePointer(), &posqCorrection.getDevicePointer(), &posCellOffsetsDevice.getDevicePointer(),
+                        &g->offsets.getDevicePointer(), &numMolecules, &numMolAtoms, &contiguous, &atomsPtr,
+                        &periodicBoxVecX, &periodicBoxVecY, &periodicBoxVecZ, &invPeriodicBoxSize,
+                        &useHilbert, &invBinWidth, &xbins, &ybins, &g->molBins.getDevicePointer(),
+                        &devBoxPtr, &useDevBox, &maxCutoff};
+                executeKernel(computeMoleculeBinsKernel, binArgs, numMolecules, 256);
+            }
+            else {
+                void* binArgs[] = {&posq.getDevicePointer(), &posCellOffsetsDevice.getDevicePointer(),
+                        &g->offsets.getDevicePointer(), &numMolecules, &numMolAtoms, &contiguous, &atomsPtr,
+                        &periodicBoxVecX, &periodicBoxVecY, &periodicBoxVecZ, &invPeriodicBoxSize,
+                        &useHilbert, &invBinWidth, &xbins, &ybins, &g->molBins.getDevicePointer(),
+                        &devBoxPtr, &useDevBox, &maxCutoff};
+                executeKernel(computeMoleculeBinsKernel, binArgs, numMolecules, 256);
+            }
+            g->sorter->sort(g->molBins);
+            int totalGroupAtoms = numMolecules * numMolAtoms;
+            if (useMixedPrecision) {
+                void* gatherArgs[] = {&posq.getDevicePointer(), &reorderPosqScratch.getDevicePointer(),
+                        &posqCorrection.getDevicePointer(), &reorderPosqCorrScratch.getDevicePointer(),
+                        &velm.getDevicePointer(), &reorderVelmScratch.getDevicePointer(),
+                        &atomIndexDevice.getDevicePointer(), &reorderAtomIndexScratch.getDevicePointer(),
+                        &posCellOffsetsDevice.getDevicePointer(), &reorderCellOffsetsScratch.getDevicePointer(),
+                        &g->molBins.getDevicePointer(), &g->offsets.getDevicePointer(),
+                        &numMolecules, &numMolAtoms, &contiguous, &atomsPtr};
+                executeKernel(gatherGroupAtomsKernel, gatherArgs, totalGroupAtoms, 256);
+                void* scatterArgs[] = {&posq.getDevicePointer(), &reorderPosqScratch.getDevicePointer(),
+                        &posqCorrection.getDevicePointer(), &reorderPosqCorrScratch.getDevicePointer(),
+                        &velm.getDevicePointer(), &reorderVelmScratch.getDevicePointer(),
+                        &atomIndexDevice.getDevicePointer(), &reorderAtomIndexScratch.getDevicePointer(),
+                        &posCellOffsetsDevice.getDevicePointer(), &reorderCellOffsetsScratch.getDevicePointer(),
+                        &g->offsets.getDevicePointer(),
+                        &numMolecules, &numMolAtoms, &contiguous, &atomsPtr};
+                executeKernel(scatterGroupAtomsKernel, scatterArgs, totalGroupAtoms, 256);
+            }
+            else {
+                void* gatherArgs[] = {&posq.getDevicePointer(), &reorderPosqScratch.getDevicePointer(),
+                        &velm.getDevicePointer(), &reorderVelmScratch.getDevicePointer(),
+                        &atomIndexDevice.getDevicePointer(), &reorderAtomIndexScratch.getDevicePointer(),
+                        &posCellOffsetsDevice.getDevicePointer(), &reorderCellOffsetsScratch.getDevicePointer(),
+                        &g->molBins.getDevicePointer(), &g->offsets.getDevicePointer(),
+                        &numMolecules, &numMolAtoms, &contiguous, &atomsPtr};
+                executeKernel(gatherGroupAtomsKernel, gatherArgs, totalGroupAtoms, 256);
+                void* scatterArgs[] = {&posq.getDevicePointer(), &reorderPosqScratch.getDevicePointer(),
+                        &velm.getDevicePointer(), &reorderVelmScratch.getDevicePointer(),
+                        &atomIndexDevice.getDevicePointer(), &reorderAtomIndexScratch.getDevicePointer(),
+                        &posCellOffsetsDevice.getDevicePointer(), &reorderCellOffsetsScratch.getDevicePointer(),
+                        &g->offsets.getDevicePointer(),
+                        &numMolecules, &numMolAtoms, &contiguous, &atomsPtr};
+                executeKernel(scatterGroupAtomsKernel, scatterArgs, totalGroupAtoms, 256);
+            }
+        }
+    }
+    hostAtomIndexDirty = true;
+    hostPosCellOffsetsDirty = true;
+    devicePosCellOffsetsDirty = false;
+    hasNonZeroCellOffsets = true;
+    return true;
 }

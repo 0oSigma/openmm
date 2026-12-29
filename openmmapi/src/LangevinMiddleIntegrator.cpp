@@ -88,9 +88,29 @@ bool LangevinMiddleIntegrator::kineticEnergyRequiresForce() const {
 void LangevinMiddleIntegrator::step(int steps) {
     if (context == NULL)
         throw OpenMMException("This Integrator is not bound to a context!");  
-    for (int i = 0; i < steps; ++i) {
+    int groups = getIntegrationForceGroups();
+    IntegrateLangevinMiddleStepKernel& stepKernel = kernel.getAs<IntegrateLangevinMiddleStepKernel>();
+    int i = 0;
+    while (i < steps) {
+        int remaining = steps - i;
+        if (remaining >= 2 && !context->hasValidBarostatForces(groups)) {
+            int forceMaxBatch = context->getMaxGraphBatchSteps();
+            int batch = (remaining < forceMaxBatch ? remaining : forceMaxBatch);
+            if (batch >= 2) {
+                int done = stepKernel.executeBatch(*context, *this, batch);
+                if (done > 0) {
+                    context->getLastForceGroups() = groups;
+                    context->advanceGraphBatchSteps(done);
+                    i += done;
+                    continue;
+                }
+            }
+        }
         context->updateContextState();
-        context->calcForcesAndEnergy(true, false, getIntegrationForceGroups());
-        kernel.getAs<IntegrateLangevinMiddleStepKernel>().execute(*context, *this);
+        if (!context->hasValidBarostatForces(groups))
+            context->calcForcesAndEnergy(true, false, groups);
+        context->clearBarostatForcesValid();
+        stepKernel.execute(*context, *this);
+        i++;
     }
 }

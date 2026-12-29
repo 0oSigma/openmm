@@ -99,7 +99,8 @@ void CudaIntegrationUtilities::applyConstraintsImpl(bool constrainVelocities, do
                 ccmaFullKernel->setArg(14, tol);
             else
                 ccmaFullKernel->setArg(14, (float) tol);
-            ccmaFullKernel->execute(128, 128);
+            int ccmaThreads = (ccmaConstraintAtoms.getSize() <= 32 && ccmaAtoms.getSize() <= 64) ? 32 : 128;
+            ccmaFullKernel->execute(ccmaThreads, ccmaThreads);
         }
         else {
             ccmaForceKernel->setArg(6, ccmaConvergedDeviceMemory);

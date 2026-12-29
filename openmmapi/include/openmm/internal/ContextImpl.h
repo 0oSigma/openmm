@@ -293,6 +293,22 @@ public:
      * means you shouldn't.
      */
     Context* createLinkedContext(const System& system, Integrator& integrator);
+    void setBarostatForcesValid(int groups) {
+        barostatForcesValid = true;
+        barostatForceGroups = groups;
+    }
+    bool hasValidBarostatForces(int groups) const {
+        return barostatForcesValid && barostatForceGroups == groups;
+    }
+    void clearBarostatForcesValid() {
+        barostatForcesValid = false;
+    }
+    int getMaxGraphBatchSteps() const;
+    void executeGraphUpdateState();
+    void advanceGraphBatchSteps(int steps);
+    bool ensureBarostatForceEnergyGraph(int groups, bool skipMerge);
+    bool launchBarostatForceEnergyAsync(int groups, int slot, double& hostEnergyOut);
+    bool finishBarostatForceEnergyAsync(double& initialEnergy, double& finalEnergy, double initialHostEnergy, double finalHostEnergy);
 private:
     friend class Context;
     void initialize();
@@ -307,6 +323,9 @@ private:
     Platform* platform;
     Kernel initializeForcesKernel, updateStateDataKernel, applyConstraintsKernel, virtualSitesKernel;
     void* platformData;
+    bool barostatForcesValid;
+    int barostatForceGroups;
+    bool paramsDirty;
 };
 
 } // namespace OpenMM

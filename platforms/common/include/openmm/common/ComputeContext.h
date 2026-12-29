@@ -282,6 +282,15 @@ public:
         stepsSinceReorder = steps;
     }
     /**
+     * Get the version of cached device state affected by atom order changes and checkpoint loads.
+     */
+    unsigned long long getAtomOrderVersion() const {
+        return atomOrderVersion;
+    }
+    void markAtomOrderChanged() {
+        ++atomOrderVersion;
+    }
+    /**
      * Get whether atoms were reordered during the most recent force/energy computation.
      */
     bool getAtomsWereReordered() const {
@@ -433,6 +442,8 @@ public:
      * Get the host-side vector which contains the index of each atom.
      */
     const std::vector<int>& getAtomIndex() const {
+        if (hostAtomIndexDirty)
+            syncAtomIndexToHost();
         return atomIndex;
     }
     /**
@@ -447,6 +458,17 @@ public:
      * Get the number of cells by which the positions are offset.
      */
     std::vector<mm_int4>& getPosCellOffsets() {
+        if (hostPosCellOffsetsDirty)
+            syncPosCellOffsetsToHost();
+        devicePosCellOffsetsDirty = true;
+        return posCellOffsets;
+    }
+    /**
+     * Get a read-only reference to the host-side cell offsets (syncs from device if needed without invalidating device copy).
+     */
+    const std::vector<mm_int4>& getPosCellOffsetsConst() const {
+        if (hostPosCellOffsetsDirty)
+            syncPosCellOffsetsToHost();
         return posCellOffsets;
     }
     /**
@@ -454,6 +476,36 @@ public:
      */
     void setPosCellOffsets(std::vector<mm_int4>& offsets) {
         posCellOffsets = offsets;
+        hostPosCellOffsetsDirty = false;
+        devicePosCellOffsetsDirty = true;
+    }
+    virtual bool hasDevicePosCellOffsets() const {
+        return false;
+    }
+    virtual ArrayInterface& getPosCellOffsetsArray() {
+        throw OpenMMException("getPosCellOffsetsArray() is not implemented for this platform");
+    }
+    virtual void clearPosCellOffsets() {
+        for (auto& offset : posCellOffsets)
+            offset = mm_int4(0, 0, 0, 0);
+        hostPosCellOffsetsDirty = false;
+        devicePosCellOffsetsDirty = true;
+    }
+    void ensureDevicePosCellOffsetsUpToDate() {
+        if (devicePosCellOffsetsDirty) {
+            syncPosCellOffsetsToDevice();
+            devicePosCellOffsetsDirty = false;
+        }
+    }
+    void markDeviceAtomIndexUpdated() {
+        hostAtomIndexDirty = true;
+    }
+    virtual void markDevicePosCellOffsetsUpdated() {
+        hostPosCellOffsetsDirty = true;
+        devicePosCellOffsetsDirty = false;
+    }
+    virtual bool unwrapPositionsOnDevice(const Vec3& a, const Vec3& b, const Vec3& c) {
+        return false;
     }
     /**
      * Replace all occurrences of a list of substrings.
@@ -611,12 +663,162 @@ public:
      * up to date.
      */
     void updateGlobalParamValues();
+    virtual bool supportsStepGraph() const {
+        return false;
+    }
+    virtual bool isCapturingStepGraph() const {
+        return false;
+    }
+    virtual bool isCapturingForceEnergyGraph() const {
+        return false;
+    }
+    bool isCapturingAnyGraph() const {
+        return isCapturingStepGraph() || isCapturingForceEnergyGraph();
+    }
+    virtual void addForceEnergyHostTerm(double c0, double c1) {
+    }
+    virtual void disableStepGraph() {
+    }
+    virtual void invalidateStepGraph() {
+    }
+    virtual bool hasValidStepGraph(int groups) const {
+        return false;
+    }
+    virtual bool beginStepGraphCapture(int groups) {
+        return false;
+    }
+    virtual bool endStepGraphCapture() {
+        return false;
+    }
+    virtual void launchStepGraph(int count) {
+    }
+    virtual int getMaxGraphBatchSteps() const {
+        return 0;
+    }
+    virtual void advanceGraphBatchCounters(int count, double stepSize) {
+    }
+    virtual bool hasDeviceBoxFloat() const {
+        return false;
+    }
+    virtual ArrayInterface& getDeviceBoxFloat() {
+        throw OpenMMException("Device box buffer is not supported by this context.");
+    }
+    virtual void markStepGraphBoxDependent() {
+    }
+    virtual bool hasNonZeroPosCellOffsets() const {
+        return true;
+    }
+    virtual bool hasFastForce() const {
+        return false;
+    }
+    virtual ArrayInterface& getRawLongForceBuffer() {
+        return getLongForceBuffer();
+    }
+    virtual ArrayInterface& getFastForce() {
+        throw OpenMMException("Fast force buffer is not supported by this context.");
+    }
+    virtual ArrayInterface& getLongForceDirty() {
+        throw OpenMMException("Long force dirty flag is not supported by this context.");
+    }
+    virtual bool isLongForceExternallyUsed() const {
+        return true;
+    }
+    virtual bool canSkipStepGraphForceClear() const {
+        return false;
+    }
+    virtual void markForcesNotCleanForStepGraph() {
+    }
+    virtual void markForcesCleanForStepGraph() {
+    }
+    virtual void ensureForcesCleanForStepGraph() {
+    }
+    virtual void markLongForceDirtyOnDevice() {
+    }
+    virtual ArrayInterface& getPmeForce() {
+        throw OpenMMException("PME force buffer is not supported by this context.");
+    }
+    virtual bool claimDirectPmeForce() {
+        return false;
+    }
+    virtual void mergeFastAndPmeForce() {
+    }
+    virtual bool hasFusedCMMotion() const {
+        return false;
+    }
+    virtual ArrayInterface& getCMStateBuffer() {
+        throw OpenMMException("CM state buffer is not supported by this context.");
+    }
+    virtual void registerCMMotionRemover(double invTotalMass) {
+    }
+    virtual void prepareFusedCMMotion() {
+    }
+    virtual void clearFusedCMVel() {
+    }
+    virtual bool supportsGpuAsyncBarostat() const {
+        return false;
+    }
+    virtual ArrayInterface& getDeviceBoxDouble() {
+        throw OpenMMException("Device box double buffer is not supported by this context.");
+    }
+    virtual ArrayInterface& getEnergySumBuffer() {
+        throw OpenMMException("Energy sum buffer is not supported by this context.");
+    }
+    virtual ArrayInterface& getNonbondedInteractionCount() {
+        throw OpenMMException("Nonbonded interaction count is not supported by this context.");
+    }
+    virtual unsigned int getNonbondedMaxTiles() const {
+        return 0;
+    }
+    virtual unsigned int getNonbondedMaxSinglePairs() const {
+        return 0;
+    }
+    virtual double getForceEnergyHostC1() const {
+        return 0.0;
+    }
+    virtual double getMinAllowedBoxSize() const {
+        return 0.0;
+    }
+    virtual unsigned long long getHostBoxVersion() const {
+        return 0;
+    }
+    virtual void markHostBoxDirty() {
+    }
+    virtual void syncHostBoxFromDevice() const {
+    }
+    virtual bool checkAsyncBarostatHeadroom() {
+        return false;
+    }
+    virtual bool launchForceEnergyGraphGpuOnly(int groups) {
+        return false;
+    }
+    virtual void enqueueAsyncBarostatCountDownload(ArrayInterface& maxCountsBuf) {
+    }
+    void registerPmeStepsToSort(int* ptr) {
+        pmeStepsToSortPtr = ptr;
+    }
+    void forceNonGraphStep() {
+        forceNextStepNoGraph = true;
+    }
+    void clearForceNonGraphStep() {
+        forceNextStepNoGraph = false;
+    }
 protected:
     struct Molecule;
     struct MoleculeGroup;
     class VirtualSiteInfo;
     void findMoleculeGroups();
     void resetAtomOrder();
+    virtual void syncAtomIndexToHost() const {
+    }
+    virtual void syncPosCellOffsetsToHost() const {
+    }
+    virtual void syncPosCellOffsetsToDevice() {
+    }
+    virtual bool tryGpuReorderAtoms() {
+        return false;
+    }
+    virtual void onMoleculeGroupsUpdated() {
+    }
     /**
      * This is the internal implementation of reorderAtoms(), templatized by the numerical precision in use.
      */
@@ -626,13 +828,16 @@ protected:
     double time;
     int numAtoms, paddedNumAtoms, computeForceCount, stepsSinceReorder;
     long long stepCount;
+    unsigned long long atomOrderVersion = 0;
     bool forceNextReorder, atomsWereReordered, forcesValid, hasInitializedGlobals;
+    mutable bool hostAtomIndexDirty, hostPosCellOffsetsDirty;
+    bool devicePosCellOffsetsDirty;
     ComputeQueue defaultQueue, currentQueue;
     std::vector<ComputeForceInfo*> forces;
     std::vector<Molecule> molecules;
     std::vector<MoleculeGroup> moleculeGroups;
-    std::vector<int> atomIndex;
-    std::vector<mm_int4> posCellOffsets;
+    mutable std::vector<int> atomIndex;
+    mutable std::vector<mm_int4> posCellOffsets;
     std::vector<ReorderListener*> reorderListeners;
     std::vector<ForcePreComputation*> preComputations;
     std::vector<ForcePostComputation*> postComputations;
@@ -640,6 +845,8 @@ protected:
     std::vector<double> lastGlobalParamValues;
     ComputeArray globalParamValues;
     WorkThread* workThread;
+    int* pmeStepsToSortPtr;
+    bool forceNextStepNoGraph;
 };
 
 struct ComputeContext::Molecule {

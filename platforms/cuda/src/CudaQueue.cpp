@@ -38,6 +38,16 @@ CudaQueue::CudaQueue() : initialized(false) {
     initialized = true;
 }
 
+CudaQueue* CudaQueue::createWithFlags(unsigned int flags) {
+    CUstream s;
+    CUresult result = cuStreamCreate(&s, flags);
+    if (result != CUDA_SUCCESS)
+        throw OpenMMException("Error creating CUDA stream: "+CudaContext::getErrorString(result));
+    CudaQueue* q = new CudaQueue(s);
+    q->initialized = true;
+    return q;
+}
+
 CudaQueue::~CudaQueue() {
     if (initialized)
         cuStreamDestroy(stream);

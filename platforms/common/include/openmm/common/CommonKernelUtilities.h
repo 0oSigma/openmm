@@ -40,6 +40,8 @@ using namespace Lepton;
  */
 
 static void setPeriodicBoxArgs(ComputeContext& cc, ComputeKernel kernel, int index) {
+    if (cc.isCapturingAnyGraph())
+        cc.markStepGraphBoxDependent();
     Vec3 a, b, c;
     cc.getPeriodicBoxVectors(a, b, c);
     if (cc.getUseDoublePrecision()) {

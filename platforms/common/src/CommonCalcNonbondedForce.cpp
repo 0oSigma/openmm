@@ -35,10 +35,53 @@
 #include <assert.h>
 #include <cmath>
 #include <iterator>
+#include <map>
+#include <mutex>
 #include <set>
 
 using namespace OpenMM;
 using namespace std;
+
+namespace {
+struct FusedPmeFftState {
+    bool enabled = false;
+    int xySmemBytes = 0;
+    int xyBlockSize = 512;
+    ComputeKernel zFwdKernel;
+    ComputeKernel xyForceKernel;
+    ComputeKernel xyForceEnergyKernel;
+    ComputeKernel xyEnergyKernel;
+    ComputeKernel zInvKernel;
+};
+static std::mutex fusedPmeFftMutex;
+static map<const CommonCalcNonbondedForceKernel*, FusedPmeFftState> fusedPmeFftStates;
+
+static bool factorTwoStage(int n, int& r0, int& r1) {
+    static const int radices[] = {2, 3, 4, 5, 6, 7, 8, 9, 10, 12};
+    int bestMax = 1000;
+    int bestR0 = 0, bestR1 = 0;
+    for (int a : radices) {
+        if (n % a != 0)
+            continue;
+        int b = n / a;
+        for (int c : radices) {
+            if (c == b) {
+                int m = max(a, b);
+                if (m < bestMax || (m == bestMax && a <= b && bestR0 > bestR1)) {
+                    bestMax = m;
+                    bestR0 = min(a, b);
+                    bestR1 = max(a, b);
+                }
+            }
+        }
+    }
+    if (bestR0 == 0)
+        return false;
+    r0 = bestR0;
+    r1 = bestR1;
+    return true;
+}
+}
 
 class CommonCalcNonbondedForceKernel::ForceInfo : public ComputeForceInfo {
 public:
@@ -194,7 +237,7 @@ public:
     }
     double computeForceAndEnergy(bool includeForces, bool includeEnergy, int groups) {
         if ((groups&(1<<forceGroup)) != 0) {
-            event->wait();
+            event->queueWait(cc.getCurrentQueue());
             if (includeEnergy)
                 addEnergyKernel->execute(pmeEnergyBuffer.getSize());
         }
@@ -209,16 +252,24 @@ private:
 };
 
 CommonCalcNonbondedForceKernel::~CommonCalcNonbondedForceKernel() {
+    {
+        std::lock_guard<std::mutex> lock(fusedPmeFftMutex);
+        fusedPmeFftStates.erase(this);
+    }
     ContextSelector selector(cc);
     if (pmeio != NULL)
         delete pmeio;
 }
 
 void CommonCalcNonbondedForceKernel::commonInitialize(const System& system, const NonbondedForce& force, bool usePmeQueue,
-        bool deviceIsCpu, bool useFixedPointChargeSpreading, bool useCpuPme) {
+        bool deviceIsCpu, bool useFixedPointChargeSpreading, bool useCpuPme, bool enableOffsetReuse) {
     this->usePmeQueue = false;
     this->deviceIsCpu = deviceIsCpu;
     this->useFixedPointChargeSpreading = useFixedPointChargeSpreading;
+    this->useFixedPoint32ChargeSpreading = false;
+    this->useWarpPme = false;
+    this->useBrickPme = false;
+    this->useDeviceBoxPme = false;
     this->useCpuPme = useCpuPme;
     ContextSelector selector(cc);
     int forceIndex;
@@ -256,13 +307,16 @@ void CommonCalcNonbondedForceKernel::commonInitialize(const System& system, cons
     vector<vector<int> > exclusionList(numParticles);
     hasCoulomb = false;
     hasLJ = false;
+    double maxAbsCharge = 0.0;
     for (int i = 0; i < numParticles; i++) {
         double charge, sigma, epsilon;
         force.getParticleParameters(i, charge, sigma, epsilon);
         baseParticleParamVec[i] = mm_float4(charge, sigma, epsilon, 0);
         exclusionList[i].push_back(i);
-        if (charge != 0.0)
+        if (charge != 0.0) {
             hasCoulomb = true;
+            maxAbsCharge = max(maxAbsCharge, fabs(charge));
+        }
         if (epsilon != 0.0)
             hasLJ = true;
     }
@@ -319,6 +373,7 @@ void CommonCalcNonbondedForceKernel::commonInitialize(const System& system, cons
     paramsDefines["WORK_GROUP_SIZE"] = cc.intToString(cc.ThreadBlockSize);
     paramsDefines["CHARGE_BUFFER_SIZE"] = cc.intToString(cc.getNumThreadBlocks());
     hasOffsets = (force.getNumParticleParameterOffsets() > 0 || force.getNumExceptionParameterOffsets() > 0);
+    allowOffsetReuse = enableOffsetReuse && hasOffsets && nonbondedMethod == PME && !deviceIsCpu && !useCpuPme;
     if (hasOffsets)
         paramsDefines["HAS_OFFSETS"] = "1";
     if (force.getNumParticleParameterOffsets() > 0)
@@ -414,10 +469,37 @@ void CommonCalcNonbondedForceKernel::commonInitialize(const System& system, cons
             pmeDefines["GRID_SIZE_Z"] = cc.intToString(gridSizeZ);
             pmeDefines["EPSILON_FACTOR"] = cc.doubleToString(sqrt(ONE_4PI_EPS0));
             pmeDefines["M_PI"] = cc.doubleToString(M_PI);
+            useFixedPoint32ChargeSpreading = (useFixedPointChargeSpreading && !cc.getUseDoublePrecision() && !doLJPME && !hasOffsets && maxAbsCharge <= 5.0);
+            useWarpPme = (!deviceIsCpu && !cc.getUseDoublePrecision() && PmeOrder == 5 && cc.getSIMDWidth() == 32 && cc.getMaxThreadBlockSize() >= 256);
+            useBrickPme = (useFixedPoint32ChargeSpreading && useWarpPme && !doLJPME && hasCoulomb && gridSizeX >= 16 && gridSizeY >= 16 && gridSizeZ >= 16 && cc.getMaxThreadBlockSize() >= 512);
+            useDeviceBoxPme = (useBrickPme && cc.hasDeviceBoxFloat());
+            numPmeBricks = 0;
+            if (useFixedPoint32ChargeSpreading) {
+                pmeDefines["USE_FIXED_POINT_32_CHARGE_SPREADING"] = "1";
+                pmeDefines["PME_FIXED_SCALE"] = "8388608.0f";
+                pmeDefines["PME_INV_FIXED_SCALE"] = "1.1920928955078125e-7f";
+            }
             if (useFixedPointChargeSpreading)
                 pmeDefines["USE_FIXED_POINT_CHARGE_SPREADING"] = "1";
+            if (useWarpPme)
+                pmeDefines["USE_WARP_PME"] = "1";
+            if (useBrickPme) {
+                int brickNx = (gridSizeX + 7) / 8;
+                int brickNy = (gridSizeY + 7) / 8;
+                int brickNz = (gridSizeZ + 7) / 8;
+                numPmeBricks = brickNx * brickNy * brickNz;
+                pmeDefines["USE_BRICK_PME"] = "1";
+                pmeDefines["BRICK_NX"] = cc.intToString(brickNx);
+                pmeDefines["BRICK_NY"] = cc.intToString(brickNy);
+                pmeDefines["BRICK_NZ"] = cc.intToString(brickNz);
+                pmeDefines["NUM_BRICKS"] = cc.intToString(numPmeBricks);
+                if (useDeviceBoxPme)
+                    pmeDefines["USE_DEVICE_BOX"] = "1";
+            }
             if (deviceIsCpu)
                 pmeDefines["DEVICE_IS_CPU"] = "1";
+            if (useCpuPme || doLJPME || hasOffsets)
+                cc.disableStepGraph();
             if (useCpuPme && !doLJPME && usePosqCharges) {
                 // Create the CPU PME kernel.
 
@@ -442,9 +524,9 @@ void CommonCalcNonbondedForceKernel::commonInitialize(const System& system, cons
                 if (doLJPME) {
                     gridElements = max(gridElements, dispersionGridSizeX*dispersionGridSizeY*dispersionGridSizeZ);
                 }
-                pmeGrid1.initialize(cc, gridElements, 2*elementSize, "pmeGrid1");
+                pmeGrid1.initialize(cc, gridElements, elementSize, "pmeGrid1");
                 pmeGrid2.initialize(cc, gridElements, 2*elementSize, "pmeGrid2");
-                if (useFixedPointChargeSpreading)
+                if (useFixedPointChargeSpreading && !useFixedPoint32ChargeSpreading)
                     cc.addAutoclearBuffer(pmeGrid2);
                 else
                     cc.addAutoclearBuffer(pmeGrid1);
@@ -457,11 +539,61 @@ void CommonCalcNonbondedForceKernel::commonInitialize(const System& system, cons
                     pmeDispersionBsplineModuliZ.initialize(cc, dispersionGridSizeZ, elementSize, "pmeDispersionBsplineModuliZ");
                 }
                 pmeAtomGridIndex.initialize<mm_int2>(cc, numParticles, "pmeAtomGridIndex");
+                if (useBrickPme) {
+                    pmeBrickCounts.initialize<int>(cc, numPmeBricks, "pmeBrickCounts");
+                    cc.clearBuffer(pmeBrickCounts);
+                    pmeBrickOffsets.initialize<int>(cc, numPmeBricks + 1, "pmeBrickOffsets");
+                    pmeTempAtomSlot.initialize<mm_int2>(cc, numParticles, "pmeTempAtomSlot");
+                    pmeTempAtomDR.initialize<mm_float4>(cc, numParticles, "pmeTempAtomDR");
+                    pmeBrickAtomIdxLoc.initialize<mm_int2>(cc, numParticles, "pmeBrickAtomIdxLoc");
+                    pmeBrickAtomDR.initialize<mm_float4>(cc, numParticles, "pmeBrickAtomDR");
+                }
                 int energyElementSize = (cc.getUseDoublePrecision() || cc.getUseMixedPrecision() ? sizeof(double) : sizeof(float));
-                pmeEnergyBuffer.initialize(cc, cc.getNumThreadBlocks()*ComputeContext::ThreadBlockSize, energyElementSize, "pmeEnergyBuffer");
+                pmeEnergyBuffer.initialize(cc, cc.getNumThreadBlocks(), energyElementSize, "pmeEnergyBuffer");
                 cc.clearBuffer(pmeEnergyBuffer);
-                sort = cc.createSort(new SortTrait(), cc.getNumAtoms());
-                fft = cc.createFFT(gridSizeX, gridSizeY, gridSizeZ, true);
+                if (!useBrickPme)
+                    sort = cc.createSort(new SortTrait(), cc.getNumAtoms());
+                bool useFusedPmeFft = false;
+                int xr0 = 0, xr1 = 0, yr0 = 0, yr1 = 0, zhr0 = 0, zhr1 = 0;
+                int fusedXyBlockSize = 512;
+                int fusedXySmemBytes = 0;
+                if (cc.hasFastForce() && useFixedPoint32ChargeSpreading && !doLJPME && hasCoulomb &&
+                        !deviceIsCpu && !cc.getUseDoublePrecision() && (gridSizeZ % 2 == 0) &&
+                        gridSizeX >= 16 && gridSizeY >= 16 && gridSizeZ >= 16 &&
+                        gridSizeX <= 144 && gridSizeY <= 144 && gridSizeZ <= 256 &&
+                        factorTwoStage(gridSizeX, xr0, xr1) &&
+                        factorTwoStage(gridSizeY, yr0, yr1) &&
+                        factorTwoStage(gridSizeZ / 2, zhr0, zhr1)) {
+                    int nyPad = gridSizeY | 1;
+                    int dynSmemBytes = gridSizeX * nyPad * (int)(2 * sizeof(float));
+                    int staticSmemBytes = (gridSizeX + gridSizeY) * (int)(3 * sizeof(float)) + 256;
+                    int eBufSize = (usePmeQueue ? (int)pmeEnergyBuffer.getSize() : (int)cc.getEnergyBuffer().getSize());
+                    if (dynSmemBytes + staticSmemBytes <= 96000 && eBufSize >= gridSizeZ / 2 + 1 &&
+                            cc.getMaxThreadBlockSize() >= 256) {
+                        useFusedPmeFft = true;
+                        int maxRadixXY = max(xr1, yr1);
+                        fusedXyBlockSize = (maxRadixXY <= 8 && cc.getMaxThreadBlockSize() >= 512 ? 512 : 256);
+                        fusedXySmemBytes = dynSmemBytes;
+                    }
+                }
+                if (useFusedPmeFft) {
+                    pmeDefines["USE_FUSED_PME_FFT"] = "1";
+                    pmeDefines["FFT_XY_BLOCK_SIZE"] = cc.intToString(fusedXyBlockSize);
+                    pmeDefines["FFT_NY_PAD"] = cc.intToString(gridSizeY | 1);
+                    pmeDefines["FFT_X_R0"] = cc.intToString(xr0);
+                    pmeDefines["FFT_X_R1"] = cc.intToString(xr1);
+                    pmeDefines["FFT_Y_R0"] = cc.intToString(yr0);
+                    pmeDefines["FFT_Y_R1"] = cc.intToString(yr1);
+                    pmeDefines["FFT_ZH_R0"] = cc.intToString(zhr0);
+                    pmeDefines["FFT_ZH_R1"] = cc.intToString(zhr1);
+                    std::lock_guard<std::mutex> lock(fusedPmeFftMutex);
+                    FusedPmeFftState& st = fusedPmeFftStates[this];
+                    st.enabled = true;
+                    st.xySmemBytes = fusedXySmemBytes;
+                    st.xyBlockSize = fusedXyBlockSize;
+                }
+                if (!useFusedPmeFft)
+                    fft = cc.createFFT(gridSizeX, gridSizeY, gridSizeZ, true);
                 if (doLJPME)
                     dispersionFft = cc.createFFT(dispersionGridSizeX, dispersionGridSizeY, dispersionGridSizeZ, true);
                 this->usePmeQueue = usePmeQueue;
@@ -473,9 +605,13 @@ void CommonCalcNonbondedForceKernel::commonInitialize(const System& system, cons
                         recipForceGroup = force.getForceGroup();
                     pmeSyncEvent = cc.createEvent();
                     paramsSyncEvent = cc.createEvent();
-                    cc.addPreComputation(new SyncQueuePreComputation(cc, pmeQueue, pmeSyncEvent, recipForceGroup));
+                    cc.addPreComputation(new SyncQueuePreComputation(cc, pmeQueue, cc.createEvent(), recipForceGroup));
                     cc.addPostComputation(syncQueue = new SyncQueuePostComputation(cc, pmeSyncEvent, pmeEnergyBuffer, recipForceGroup));
                 }
+                if (useCpuPme || doLJPME || hasOffsets)
+                    cc.disableStepGraph();
+                else if (hasCoulomb && !useBrickPme)
+                    cc.registerPmeStepsToSort(&stepsToSort);
 
                 // Initialize the b-spline moduli.
 
@@ -618,8 +754,11 @@ void CommonCalcNonbondedForceKernel::commonInitialize(const System& system, cons
         cc.getNonbondedUtilities().addParameter(ComputeParameterInfo(sigmaEpsilon, prefix+"sigmaEpsilon", "float", 2));
     }
     source = cc.replaceStrings(source, replacements);
-    if (force.getIncludeDirectSpace())
+    if (force.getIncludeDirectSpace()) {
+        if ((nonbondedMethod == PME || nonbondedMethod == Ewald) && !doLJPME && hasCoulomb && !cc.getUseDoublePrecision())
+            cc.getNonbondedUtilities().setEwaldForceTable(alpha, force.getCutoffDistance(), ONE_4PI_EPS0);
         cc.getNonbondedUtilities().addInteraction(useCutoff, usePeriodic, true, force.getCutoffDistance(), exclusionList, source, force.getForceGroup(), numParticles > 3000, true);
+    }
 
     // Initialize the exceptions.
 
@@ -768,10 +907,14 @@ double CommonCalcNonbondedForceKernel::execute(ContextImpl& context, bool includ
 
             map<string, string> replacements;
             replacements["CHARGE"] = (usePosqCharges ? "pos.w" : "charges[atom]");
+            bool useDirectPmeForce = (useBrickPme && cc.hasFastForce() && cc.claimDirectPmeForce());
+            if (useDirectPmeForce)
+                pmeDefines["USE_DIRECT_PME_FORCE"] = "1";
             ComputeProgram program = cc.compileProgram(cc.replaceStrings(CommonKernelSources::pme, replacements), pmeDefines);
             pmeGridIndexKernel = program->createKernel("findAtomGridIndex");
             pmeSpreadChargeKernel = program->createKernel("gridSpreadCharge");
             pmeConvolutionKernel = program->createKernel("reciprocalConvolution");
+            pmeConvolutionEnergyKernel = program->createKernel("reciprocalConvolutionAndEnergy");
             pmeEvalEnergyKernel = program->createKernel("gridEvaluateEnergy");
             pmeInterpolateForceKernel = program->createKernel("gridInterpolateForce");
             pmeGridIndexKernel->addArg(cc.getPosq());
@@ -779,7 +922,7 @@ double CommonCalcNonbondedForceKernel::execute(ContextImpl& context, bool includ
             for (int i = 0; i < 8; i++)
                 pmeGridIndexKernel->addArg();
             pmeSpreadChargeKernel->addArg(cc.getPosq());
-            if (useFixedPointChargeSpreading)
+            if (useFixedPointChargeSpreading && !useFixedPoint32ChargeSpreading)
                 pmeSpreadChargeKernel->addArg(pmeGrid2);
             else
                 pmeSpreadChargeKernel->addArg(pmeGrid1);
@@ -791,8 +934,28 @@ double CommonCalcNonbondedForceKernel::execute(ContextImpl& context, bool includ
             pmeConvolutionKernel->addArg(pmeBsplineModuliX);
             pmeConvolutionKernel->addArg(pmeBsplineModuliY);
             pmeConvolutionKernel->addArg(pmeBsplineModuliZ);
-            for (int i = 0; i < 3; i++)
-                pmeConvolutionKernel->addArg();
+            if (useDeviceBoxPme) {
+                pmeConvolutionKernel->addArg(cc.getDeviceBoxFloat());
+            }
+            else {
+                for (int i = 0; i < 3; i++)
+                    pmeConvolutionKernel->addArg();
+            }
+            pmeConvolutionEnergyKernel->addArg(pmeGrid2);
+            if (usePmeQueue)
+                pmeConvolutionEnergyKernel->addArg(pmeEnergyBuffer);
+            else
+                pmeConvolutionEnergyKernel->addArg(cc.getEnergyBuffer());
+            pmeConvolutionEnergyKernel->addArg(pmeBsplineModuliX);
+            pmeConvolutionEnergyKernel->addArg(pmeBsplineModuliY);
+            pmeConvolutionEnergyKernel->addArg(pmeBsplineModuliZ);
+            if (useDeviceBoxPme) {
+                pmeConvolutionEnergyKernel->addArg(cc.getDeviceBoxFloat());
+            }
+            else {
+                for (int i = 0; i < 3; i++)
+                    pmeConvolutionEnergyKernel->addArg();
+            }
             pmeEvalEnergyKernel->addArg(pmeGrid2);
             if (usePmeQueue)
                 pmeEvalEnergyKernel->addArg(pmeEnergyBuffer);
@@ -804,16 +967,115 @@ double CommonCalcNonbondedForceKernel::execute(ContextImpl& context, bool includ
             for (int i = 0; i < 3; i++)
                 pmeEvalEnergyKernel->addArg();
             pmeInterpolateForceKernel->addArg(cc.getPosq());
-            pmeInterpolateForceKernel->addArg(cc.getLongForceBuffer());
+            pmeInterpolateForceKernel->addArg(useDirectPmeForce ? cc.getRawLongForceBuffer() : cc.getLongForceBuffer());
             pmeInterpolateForceKernel->addArg(pmeGrid1);
             for (int i = 0; i < 8; i++)
                 pmeInterpolateForceKernel->addArg();
             pmeInterpolateForceKernel->addArg(pmeAtomGridIndex);
             pmeInterpolateForceKernel->addArg(charges);
+            if (useBrickPme) {
+                pmeBrickCountKernel = program->createKernel("pmeBrickCount");
+                pmeBrickPrefixSumKernel = program->createKernel("pmeBrickPrefixSum");
+                pmeBrickScatterKernel = program->createKernel("pmeBrickScatter");
+                pmeBrickSpreadChargeKernel = program->createKernel("pmeBrickSpreadCharge");
+                pmeBrickInterpolateForceKernel = program->createKernel("pmeBrickInterpolateForce");
+                pmeBrickCountKernel->addArg(cc.getPosq());
+                if (useDeviceBoxPme) {
+                    pmeBrickCountKernel->addArg(cc.getDeviceBoxFloat());
+                }
+                else {
+                    for (int i = 0; i < 8; i++)
+                        pmeBrickCountKernel->addArg();
+                }
+                pmeBrickCountKernel->addArg(charges);
+                pmeBrickCountKernel->addArg(pmeBrickCounts);
+                pmeBrickCountKernel->addArg(pmeTempAtomSlot);
+                pmeBrickCountKernel->addArg(pmeTempAtomDR);
+                pmeBrickPrefixSumKernel->addArg(pmeBrickCounts);
+                pmeBrickPrefixSumKernel->addArg(pmeBrickOffsets);
+                pmeBrickScatterKernel->addArg(pmeTempAtomSlot);
+                pmeBrickScatterKernel->addArg(pmeTempAtomDR);
+                pmeBrickScatterKernel->addArg(pmeBrickOffsets);
+                pmeBrickScatterKernel->addArg(pmeBrickAtomIdxLoc);
+                pmeBrickScatterKernel->addArg(pmeBrickAtomDR);
+                pmeBrickSpreadChargeKernel->addArg(pmeGrid1);
+                pmeBrickSpreadChargeKernel->addArg(pmeBrickOffsets);
+                pmeBrickSpreadChargeKernel->addArg(pmeBrickAtomIdxLoc);
+                pmeBrickSpreadChargeKernel->addArg(pmeBrickAtomDR);
+                pmeBrickInterpolateForceKernel->addArg(useDirectPmeForce ? cc.getPmeForce() : cc.getLongForceBuffer());
+                pmeBrickInterpolateForceKernel->addArg(pmeGrid1);
+                if (useDeviceBoxPme) {
+                    pmeBrickInterpolateForceKernel->addArg(cc.getDeviceBoxFloat());
+                }
+                else {
+                    for (int i = 0; i < 3; i++)
+                        pmeBrickInterpolateForceKernel->addArg();
+                }
+                pmeBrickInterpolateForceKernel->addArg(pmeBrickOffsets);
+                pmeBrickInterpolateForceKernel->addArg(pmeBrickAtomIdxLoc);
+                pmeBrickInterpolateForceKernel->addArg(pmeBrickAtomDR);
+            }
             if (useFixedPointChargeSpreading) {
                 pmeFinishSpreadChargeKernel = program->createKernel("finishSpreadCharge");
-                pmeFinishSpreadChargeKernel->addArg(pmeGrid2);
-                pmeFinishSpreadChargeKernel->addArg(pmeGrid1);
+                if (useFixedPoint32ChargeSpreading) {
+                    pmeFinishSpreadChargeKernel->addArg(pmeGrid1);
+                }
+                else {
+                    pmeFinishSpreadChargeKernel->addArg(pmeGrid2);
+                    pmeFinishSpreadChargeKernel->addArg(pmeGrid1);
+                }
+            }
+            {
+                std::lock_guard<std::mutex> lock(fusedPmeFftMutex);
+                auto it = fusedPmeFftStates.find(this);
+                if (it != fusedPmeFftStates.end() && it->second.enabled) {
+                    FusedPmeFftState& st = it->second;
+                    st.zFwdKernel = program->createKernel("pmeFftZForward");
+                    st.zFwdKernel->addArg(pmeGrid1);
+                    st.zFwdKernel->addArg(pmeGrid2);
+                    st.zInvKernel = program->createKernel("pmeFftZInverse");
+                    st.zInvKernel->addArg(pmeGrid2);
+                    st.zInvKernel->addArg(pmeGrid1);
+                    st.xyForceKernel = program->createKernel("pmeFftXYConvInvForce");
+                    st.xyForceKernel->addArg(st.xySmemBytes);
+                    st.xyForceKernel->addArg(pmeGrid2);
+                    st.xyForceKernel->addArg(pmeBsplineModuliX);
+                    st.xyForceKernel->addArg(pmeBsplineModuliY);
+                    st.xyForceKernel->addArg(pmeBsplineModuliZ);
+                    if (useDeviceBoxPme) {
+                        st.xyForceKernel->addArg(cc.getDeviceBoxFloat());
+                    }
+                    else {
+                        for (int i = 0; i < 3; i++)
+                            st.xyForceKernel->addArg();
+                    }
+                    auto initEnergyXY = [&](ComputeKernel& k) {
+                        k->addArg(st.xySmemBytes);
+                        k->addArg(pmeGrid2);
+                        if (usePmeQueue) {
+                            k->addArg(pmeEnergyBuffer);
+                            k->addArg((int) pmeEnergyBuffer.getSize());
+                        }
+                        else {
+                            k->addArg(cc.getEnergyBuffer());
+                            k->addArg((int) cc.getEnergyBuffer().getSize());
+                        }
+                        k->addArg(pmeBsplineModuliX);
+                        k->addArg(pmeBsplineModuliY);
+                        k->addArg(pmeBsplineModuliZ);
+                        if (useDeviceBoxPme) {
+                            k->addArg(cc.getDeviceBoxFloat());
+                        }
+                        else {
+                            for (int i = 0; i < 3; i++)
+                                k->addArg();
+                        }
+                    };
+                    st.xyForceEnergyKernel = program->createKernel("pmeFftXYConvInvEnergy");
+                    initEnergyXY(st.xyForceEnergyKernel);
+                    st.xyEnergyKernel = program->createKernel("pmeFftXYEnergyOnly");
+                    initEnergyXY(st.xyEnergyKernel);
+                }
             }
             if (usePmeQueue)
                 syncQueue->setKernel(program->createKernel("addEnergy"));
@@ -894,9 +1156,21 @@ double CommonCalcNonbondedForceKernel::execute(ContextImpl& context, bool includ
         Vec3 a, b, c;
         cc.getPeriodicBoxVectors(a, b, c);
         double volume = a[0]*b[1]*c[2];
-        energy = ewaldSelfEnergy - totalCharge*totalCharge/(8*EPSILON0*volume*alpha*alpha);
+        double c1 = -totalCharge*totalCharge/(8*EPSILON0*alpha*alpha);
+        energy = ewaldSelfEnergy + c1/volume;
+        if (cc.isCapturingForceEnergyGraph() && !hasOffsets)
+            cc.addForceEnergyHostTerm(ewaldSelfEnergy, c1);
     }
-    if (recomputeParams || hasOffsets) {
+    // Reuse the device parameters only for force-only GPU PME calls. Parameter
+    // changes, atom reorder, and checkpoint loads require a refresh.
+    const bool reuseOffsets = allowOffsetReuse && cc.getNumContexts() == 1;
+    const bool capturing = reuseOffsets && cc.isCapturingAnyGraph();
+    const auto atomOrderVersion = reuseOffsets ? cc.getAtomOrderVersion() : 0;
+    const bool refreshOffsets = hasOffsets && (!reuseOffsets || !includeForces || includeEnergy ||
+            capturing || paramsAtomOrderVersion != atomOrderVersion);
+    if (recomputeParams || refreshOffsets) {
+        if (cc.isCapturingAnyGraph())
+            cc.markStepGraphBoxDependent();
         computeParamsKernel->setArg(1, (int) (includeEnergy && includeReciprocal));
         computeParamsKernel->execute(cc.getNumAtoms());
         if (exclusionParams.isInitialized())
@@ -906,9 +1180,6 @@ double CommonCalcNonbondedForceKernel::execute(ContextImpl& context, bool includ
             paramsSyncEvent->queueWait(pmeQueue);
         }
         if (hasOffsets) {
-            // The Ewald self energy was computed in the kernel.
-
-            energy = 0.0;
             if ((pmeGrid1.isInitialized() || cosSinSums.isInitialized()) && includeReciprocal) {
                 // Invoke a kernel to compute the correction for the neutralizing plasma.
 
@@ -922,12 +1193,18 @@ double CommonCalcNonbondedForceKernel::execute(ContextImpl& context, bool includ
                 computePlasmaCorrectionKernel->execute(ComputeContext::ThreadBlockSize, ComputeContext::ThreadBlockSize);
             }
         }
-        recomputeParams = false;
+        paramsAtomOrderVersion = atomOrderVersion;
+        // Captured updates have not run yet.
+        recomputeParams = capturing;
     }
+    if (hasOffsets)
+        energy = 0.0; // Offset-dependent Ewald self energy is computed on the device.
 
     // Do reciprocal space calculations.
 
     if (cosSinSums.isInitialized() && includeReciprocal) {
+        if (cc.isCapturingAnyGraph())
+            cc.markStepGraphBoxDependent();
         Vec3 a, b, c;
         cc.getPeriodicBoxVectors(a, b, c);
         if (cc.getUseDoublePrecision()) {
@@ -962,74 +1239,180 @@ double CommonCalcNonbondedForceKernel::execute(ContextImpl& context, bool includ
         // Execute the reciprocal space kernels.
 
         if (hasCoulomb) {
-            if (stepsToSort <= 0 || doLJPME || cc.getNumAtoms() > 15000) {
-                setPeriodicBoxArgs(cc, pmeGridIndexKernel, 2);
+            FusedPmeFftState fusedFft;
+            {
+                std::lock_guard<std::mutex> lock(fusedPmeFftMutex);
+                auto it = fusedPmeFftStates.find(this);
+                if (it != fusedPmeFftStates.end())
+                    fusedFft = it->second;
+            }
+            if (useBrickPme) {
+                if (!useDeviceBoxPme) {
+                    if (cc.isCapturingAnyGraph())
+                        cc.markStepGraphBoxDependent();
+                    setPeriodicBoxArgs(cc, pmeBrickCountKernel, 1);
+                    pmeBrickCountKernel->setArg(6, recipBoxVectorsFloat[0]);
+                    pmeBrickCountKernel->setArg(7, recipBoxVectorsFloat[1]);
+                    pmeBrickCountKernel->setArg(8, recipBoxVectorsFloat[2]);
+                }
+                pmeBrickCountKernel->execute(cc.getNumAtoms(), 256);
+                pmeBrickPrefixSumKernel->execute(512, 512);
+                pmeBrickScatterKernel->execute(cc.getNumAtoms(), 256);
+                pmeBrickSpreadChargeKernel->execute(numPmeBricks*256, 256);
+                if (!fusedFft.enabled)
+                    pmeFinishSpreadChargeKernel->execute((gridSizeX*gridSizeY*gridSizeZ+3)/4, 256);
+            }
+            else {
+                if (cc.isCapturingAnyGraph())
+                    cc.markStepGraphBoxDependent();
+                if (stepsToSort <= 0 || doLJPME || cc.getAtomsWereReordered()) {
+                    setPeriodicBoxArgs(cc, pmeGridIndexKernel, 2);
+                    if (cc.getUseDoublePrecision()) {
+                        pmeGridIndexKernel->setArg(7, recipBoxVectors[0]);
+                        pmeGridIndexKernel->setArg(8, recipBoxVectors[1]);
+                        pmeGridIndexKernel->setArg(9, recipBoxVectors[2]);
+                    }
+                    else {
+                        pmeGridIndexKernel->setArg(7, recipBoxVectorsFloat[0]);
+                        pmeGridIndexKernel->setArg(8, recipBoxVectorsFloat[1]);
+                        pmeGridIndexKernel->setArg(9, recipBoxVectorsFloat[2]);
+                    }
+                    pmeGridIndexKernel->execute(cc.getNumAtoms(), 256);
+                    sort->sort(pmeAtomGridIndex);
+                    stepsToSort = 50;
+                }
+                else if (!cc.isCapturingAnyGraph())
+                    stepsToSort--;
+                setPeriodicBoxArgs(cc, pmeSpreadChargeKernel, 2);
                 if (cc.getUseDoublePrecision()) {
-                    pmeGridIndexKernel->setArg(7, recipBoxVectors[0]);
-                    pmeGridIndexKernel->setArg(8, recipBoxVectors[1]);
-                    pmeGridIndexKernel->setArg(9, recipBoxVectors[2]);
+                    pmeSpreadChargeKernel->setArg(7, recipBoxVectors[0]);
+                    pmeSpreadChargeKernel->setArg(8, recipBoxVectors[1]);
+                    pmeSpreadChargeKernel->setArg(9, recipBoxVectors[2]);
                 }
                 else {
-                    pmeGridIndexKernel->setArg(7, recipBoxVectorsFloat[0]);
-                    pmeGridIndexKernel->setArg(8, recipBoxVectorsFloat[1]);
-                    pmeGridIndexKernel->setArg(9, recipBoxVectorsFloat[2]);
+                    pmeSpreadChargeKernel->setArg(7, recipBoxVectorsFloat[0]);
+                    pmeSpreadChargeKernel->setArg(8, recipBoxVectorsFloat[1]);
+                    pmeSpreadChargeKernel->setArg(9, recipBoxVectorsFloat[2]);
                 }
-                pmeGridIndexKernel->execute(cc.getNumAtoms());
-                sort->sort(pmeAtomGridIndex);
-                stepsToSort = 3;
+                if (useWarpPme)
+                    pmeSpreadChargeKernel->execute(cc.getNumAtoms()*PmeOrder, 256);
+                else
+                    pmeSpreadChargeKernel->execute(cc.getNumAtoms());
+                if (useFixedPointChargeSpreading && !fusedFft.enabled) {
+                    if (useFixedPoint32ChargeSpreading)
+                        pmeFinishSpreadChargeKernel->execute((gridSizeX*gridSizeY*gridSizeZ+3)/4, 256);
+                    else
+                        pmeFinishSpreadChargeKernel->execute(gridSizeX*gridSizeY*gridSizeZ, 256);
+                }
             }
-            else
-                stepsToSort--;
-            setPeriodicBoxArgs(cc, pmeSpreadChargeKernel, 2);
-            if (cc.getUseDoublePrecision()) {
-                pmeSpreadChargeKernel->setArg(7, recipBoxVectors[0]);
-                pmeSpreadChargeKernel->setArg(8, recipBoxVectors[1]);
-                pmeSpreadChargeKernel->setArg(9, recipBoxVectors[2]);
+            if (fusedFft.enabled) {
+                int zBlocks = (gridSizeX * gridSizeY + 15) / 16;
+                fusedFft.zFwdKernel->execute(zBlocks * 128, 128);
+                int xyThreads = (gridSizeZ / 2 + 1) * fusedFft.xyBlockSize;
+                if (includeForces && !includeEnergy) {
+                    if (!useDeviceBoxPme) {
+                        if (cc.isCapturingAnyGraph())
+                            cc.markStepGraphBoxDependent();
+                        fusedFft.xyForceKernel->setArg<mm_float4>(5, recipBoxVectorsFloat[0]);
+                        fusedFft.xyForceKernel->setArg<mm_float4>(6, recipBoxVectorsFloat[1]);
+                        fusedFft.xyForceKernel->setArg<mm_float4>(7, recipBoxVectorsFloat[2]);
+                    }
+                    fusedFft.xyForceKernel->execute(xyThreads, fusedFft.xyBlockSize);
+                }
+                else if (includeForces && includeEnergy) {
+                    if (!useDeviceBoxPme) {
+                        if (cc.isCapturingAnyGraph())
+                            cc.markStepGraphBoxDependent();
+                        fusedFft.xyForceEnergyKernel->setArg<mm_float4>(7, recipBoxVectorsFloat[0]);
+                        fusedFft.xyForceEnergyKernel->setArg<mm_float4>(8, recipBoxVectorsFloat[1]);
+                        fusedFft.xyForceEnergyKernel->setArg<mm_float4>(9, recipBoxVectorsFloat[2]);
+                    }
+                    fusedFft.xyForceEnergyKernel->execute(xyThreads, fusedFft.xyBlockSize);
+                }
+                else if (includeEnergy) {
+                    if (!useDeviceBoxPme) {
+                        if (cc.isCapturingAnyGraph())
+                            cc.markStepGraphBoxDependent();
+                        fusedFft.xyEnergyKernel->setArg<mm_float4>(7, recipBoxVectorsFloat[0]);
+                        fusedFft.xyEnergyKernel->setArg<mm_float4>(8, recipBoxVectorsFloat[1]);
+                        fusedFft.xyEnergyKernel->setArg<mm_float4>(9, recipBoxVectorsFloat[2]);
+                    }
+                    fusedFft.xyEnergyKernel->execute(xyThreads, fusedFft.xyBlockSize);
+                }
+                if (includeForces)
+                    fusedFft.zInvKernel->execute(zBlocks * 128, 128);
             }
             else {
-                pmeSpreadChargeKernel->setArg(7, recipBoxVectorsFloat[0]);
-                pmeSpreadChargeKernel->setArg(8, recipBoxVectorsFloat[1]);
-                pmeSpreadChargeKernel->setArg(9, recipBoxVectorsFloat[2]);
+                fft->execFFT(pmeGrid1, pmeGrid2, true);
+                int halfGridSize = gridSizeX*gridSizeY*(gridSizeZ/2+1);
+                if (includeEnergy) {
+                    if (!useDeviceBoxPme) {
+                        if (cc.isCapturingAnyGraph())
+                            cc.markStepGraphBoxDependent();
+                        if (cc.getUseDoublePrecision()) {
+                            pmeConvolutionEnergyKernel->setArg<mm_double4>(5, recipBoxVectors[0]);
+                            pmeConvolutionEnergyKernel->setArg<mm_double4>(6, recipBoxVectors[1]);
+                            pmeConvolutionEnergyKernel->setArg<mm_double4>(7, recipBoxVectors[2]);
+                        }
+                        else {
+                            pmeConvolutionEnergyKernel->setArg<mm_float4>(5, recipBoxVectorsFloat[0]);
+                            pmeConvolutionEnergyKernel->setArg<mm_float4>(6, recipBoxVectorsFloat[1]);
+                            pmeConvolutionEnergyKernel->setArg<mm_float4>(7, recipBoxVectorsFloat[2]);
+                        }
+                    }
+                    pmeConvolutionEnergyKernel->execute(halfGridSize, 256);
+                }
+                else {
+                    if (!useDeviceBoxPme) {
+                        if (cc.isCapturingAnyGraph())
+                            cc.markStepGraphBoxDependent();
+                        if (cc.getUseDoublePrecision()) {
+                            pmeConvolutionKernel->setArg<mm_double4>(4, recipBoxVectors[0]);
+                            pmeConvolutionKernel->setArg<mm_double4>(5, recipBoxVectors[1]);
+                            pmeConvolutionKernel->setArg<mm_double4>(6, recipBoxVectors[2]);
+                        }
+                        else {
+                            pmeConvolutionKernel->setArg<mm_float4>(4, recipBoxVectorsFloat[0]);
+                            pmeConvolutionKernel->setArg<mm_float4>(5, recipBoxVectorsFloat[1]);
+                            pmeConvolutionKernel->setArg<mm_float4>(6, recipBoxVectorsFloat[2]);
+                        }
+                    }
+                    pmeConvolutionKernel->execute(halfGridSize, 256);
+                }
+                if (includeForces)
+                    fft->execFFT(pmeGrid2, pmeGrid1, false);
             }
-            pmeSpreadChargeKernel->execute(cc.getNumAtoms());
-            if (useFixedPointChargeSpreading)
-                pmeFinishSpreadChargeKernel->execute(gridSizeX*gridSizeY*gridSizeZ);
-            fft->execFFT(pmeGrid1, pmeGrid2, true);
-            if (cc.getUseDoublePrecision()) {
-                pmeConvolutionKernel->setArg<mm_double4>(4, recipBoxVectors[0]);
-                pmeConvolutionKernel->setArg<mm_double4>(5, recipBoxVectors[1]);
-                pmeConvolutionKernel->setArg<mm_double4>(6, recipBoxVectors[2]);
-                pmeEvalEnergyKernel->setArg<mm_double4>(5, recipBoxVectors[0]);
-                pmeEvalEnergyKernel->setArg<mm_double4>(6, recipBoxVectors[1]);
-                pmeEvalEnergyKernel->setArg<mm_double4>(7, recipBoxVectors[2]);
+            if (includeForces) {
+                if (useBrickPme) {
+                    if (!useDeviceBoxPme) {
+                        if (cc.isCapturingAnyGraph())
+                            cc.markStepGraphBoxDependent();
+                        pmeBrickInterpolateForceKernel->setArg(2, recipBoxVectorsFloat[0]);
+                        pmeBrickInterpolateForceKernel->setArg(3, recipBoxVectorsFloat[1]);
+                        pmeBrickInterpolateForceKernel->setArg(4, recipBoxVectorsFloat[2]);
+                    }
+                    pmeBrickInterpolateForceKernel->execute(numPmeBricks*128, 128);
+                }
+                else {
+                    setPeriodicBoxArgs(cc, pmeInterpolateForceKernel, 3);
+                    if (cc.getUseDoublePrecision()) {
+                        pmeInterpolateForceKernel->setArg(8, recipBoxVectors[0]);
+                        pmeInterpolateForceKernel->setArg(9, recipBoxVectors[1]);
+                        pmeInterpolateForceKernel->setArg(10, recipBoxVectors[2]);
+                    }
+                    else {
+                        pmeInterpolateForceKernel->setArg(8, recipBoxVectorsFloat[0]);
+                        pmeInterpolateForceKernel->setArg(9, recipBoxVectorsFloat[1]);
+                        pmeInterpolateForceKernel->setArg(10, recipBoxVectorsFloat[2]);
+                    }
+                    if (deviceIsCpu)
+                        pmeInterpolateForceKernel->execute(cc.getNumThreadBlocks(), 1);
+                    else if (useWarpPme)
+                        pmeInterpolateForceKernel->execute(cc.getNumAtoms(), 256);
+                    else
+                        pmeInterpolateForceKernel->execute(cc.getNumAtoms());
+                }
             }
-            else {
-                pmeConvolutionKernel->setArg<mm_float4>(4, recipBoxVectorsFloat[0]);
-                pmeConvolutionKernel->setArg<mm_float4>(5, recipBoxVectorsFloat[1]);
-                pmeConvolutionKernel->setArg<mm_float4>(6, recipBoxVectorsFloat[2]);
-                pmeEvalEnergyKernel->setArg<mm_float4>(5, recipBoxVectorsFloat[0]);
-                pmeEvalEnergyKernel->setArg<mm_float4>(6, recipBoxVectorsFloat[1]);
-                pmeEvalEnergyKernel->setArg<mm_float4>(7, recipBoxVectorsFloat[2]);
-            }
-            if (includeEnergy)
-                pmeEvalEnergyKernel->execute(gridSizeX*gridSizeY*gridSizeZ);
-            pmeConvolutionKernel->execute(gridSizeX*gridSizeY*gridSizeZ);
-            fft->execFFT(pmeGrid2, pmeGrid1, false);
-            setPeriodicBoxArgs(cc, pmeInterpolateForceKernel, 3);
-            if (cc.getUseDoublePrecision()) {
-                pmeInterpolateForceKernel->setArg(8, recipBoxVectors[0]);
-                pmeInterpolateForceKernel->setArg(9, recipBoxVectors[1]);
-                pmeInterpolateForceKernel->setArg(10, recipBoxVectors[2]);
-            }
-            else {
-                pmeInterpolateForceKernel->setArg(8, recipBoxVectorsFloat[0]);
-                pmeInterpolateForceKernel->setArg(9, recipBoxVectorsFloat[1]);
-                pmeInterpolateForceKernel->setArg(10, recipBoxVectorsFloat[2]);
-            }
-            if (deviceIsCpu)
-                pmeInterpolateForceKernel->execute(cc.getNumThreadBlocks(), 1);
-            else
-                pmeInterpolateForceKernel->execute(cc.getNumAtoms());
         }
 
         if (doLJPME && hasLJ) {
@@ -1061,9 +1444,12 @@ double CommonCalcNonbondedForceKernel::execute(ContextImpl& context, bool includ
                 pmeDispersionSpreadChargeKernel->setArg(8, recipBoxVectorsFloat[1]);
                 pmeDispersionSpreadChargeKernel->setArg(9, recipBoxVectorsFloat[2]);
             }
-            pmeDispersionSpreadChargeKernel->execute(cc.getNumAtoms());
+            if (useWarpPme)
+                pmeDispersionSpreadChargeKernel->execute(cc.getNumAtoms()*PmeOrder, 256);
+            else
+                pmeDispersionSpreadChargeKernel->execute(cc.getNumAtoms());
             if (useFixedPointChargeSpreading)
-                pmeDispersionFinishSpreadChargeKernel->execute(gridSizeX*gridSizeY*gridSizeZ);
+                pmeDispersionFinishSpreadChargeKernel->execute(dispersionGridSizeX*dispersionGridSizeY*dispersionGridSizeZ, 256);
             dispersionFft->execFFT(pmeGrid1, pmeGrid2, true);
             if (cc.getUseDoublePrecision()) {
                 pmeDispersionConvolutionKernel->setArg(4, recipBoxVectors[0]);
@@ -1084,24 +1470,28 @@ double CommonCalcNonbondedForceKernel::execute(ContextImpl& context, bool includ
             if (!hasCoulomb)
                 cc.clearBuffer(pmeEnergyBuffer);
             if (includeEnergy)
-                pmeDispersionEvalEnergyKernel->execute(gridSizeX*gridSizeY*gridSizeZ);
-            pmeDispersionConvolutionKernel->execute(gridSizeX*gridSizeY*gridSizeZ);
-            dispersionFft->execFFT(pmeGrid2, pmeGrid1, false);
-            setPeriodicBoxArgs(cc, pmeDispersionInterpolateForceKernel, 3);
-            if (cc.getUseDoublePrecision()) {
-                pmeDispersionInterpolateForceKernel->setArg(8, recipBoxVectors[0]);
-                pmeDispersionInterpolateForceKernel->setArg(9, recipBoxVectors[1]);
-                pmeDispersionInterpolateForceKernel->setArg(10, recipBoxVectors[2]);
+                pmeDispersionEvalEnergyKernel->execute(dispersionGridSizeX*dispersionGridSizeY*dispersionGridSizeZ, 256);
+            pmeDispersionConvolutionKernel->execute(dispersionGridSizeX*dispersionGridSizeY*(dispersionGridSizeZ/2+1), 256);
+            if (includeForces) {
+                dispersionFft->execFFT(pmeGrid2, pmeGrid1, false);
+                setPeriodicBoxArgs(cc, pmeDispersionInterpolateForceKernel, 3);
+                if (cc.getUseDoublePrecision()) {
+                    pmeDispersionInterpolateForceKernel->setArg(8, recipBoxVectors[0]);
+                    pmeDispersionInterpolateForceKernel->setArg(9, recipBoxVectors[1]);
+                    pmeDispersionInterpolateForceKernel->setArg(10, recipBoxVectors[2]);
+                }
+                else {
+                    pmeDispersionInterpolateForceKernel->setArg(8, recipBoxVectorsFloat[0]);
+                    pmeDispersionInterpolateForceKernel->setArg(9, recipBoxVectorsFloat[1]);
+                    pmeDispersionInterpolateForceKernel->setArg(10, recipBoxVectorsFloat[2]);
+                }
+                if (deviceIsCpu)
+                    pmeDispersionInterpolateForceKernel->execute(cc.getNumThreadBlocks(), 1);
+                else if (useWarpPme)
+                    pmeDispersionInterpolateForceKernel->execute(cc.getNumAtoms(), 256);
+                else
+                    pmeDispersionInterpolateForceKernel->execute(cc.getNumAtoms());
             }
-            else {
-                pmeDispersionInterpolateForceKernel->setArg(8, recipBoxVectorsFloat[0]);
-                pmeDispersionInterpolateForceKernel->setArg(9, recipBoxVectorsFloat[1]);
-                pmeDispersionInterpolateForceKernel->setArg(10, recipBoxVectorsFloat[2]);
-            }
-            if (deviceIsCpu)
-                pmeDispersionInterpolateForceKernel->execute(cc.getNumThreadBlocks(), 1);
-            else
-                pmeDispersionInterpolateForceKernel->execute(cc.getNumAtoms());
         }
         if (usePmeQueue) {
             pmeSyncEvent->enqueue();
@@ -1112,6 +1502,8 @@ double CommonCalcNonbondedForceKernel::execute(ContextImpl& context, bool includ
         Vec3 a, b, c;
         cc.getPeriodicBoxVectors(a, b, c);
         energy += dispersionCoefficient/(a[0]*b[1]*c[2]);
+        if (cc.isCapturingForceEnergyGraph())
+            cc.addForceEnergyHostTerm(0.0, dispersionCoefficient);
     }
     return energy;
 }
@@ -1251,6 +1643,8 @@ void CommonCalcNonbondedForceKernel::copyParametersToContext(ContextImpl& contex
     cc.invalidateMolecules(info, firstParticle <= lastParticle || force.getNumParticleParameterOffsets() > 0,
                            firstException <= lastException || force.getNumExceptionParameterOffsets() > 0);
     recomputeParams = true;
+    cc.invalidateStepGraph();
+    cc.forceNonGraphStep();
 }
 
 void CommonCalcNonbondedForceKernel::getPMEParameters(double& alpha, int& nx, int& ny, int& nz) const {

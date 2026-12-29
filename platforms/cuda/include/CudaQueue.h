@@ -44,6 +44,7 @@ public:
      * Create a CudaQueue that create a new CUstream.
      */
     CudaQueue();
+    static CudaQueue* createWithFlags(unsigned int flags);
     ~CudaQueue();
     /**
      * Get the CUstream.

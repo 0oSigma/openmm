@@ -1154,6 +1154,8 @@ double CommonCalcConstantPotentialForceKernel::execute(ContextImpl& context, boo
 
     ensureInitialized(context);
 
+    if (cc.isCapturingAnyGraph())
+        cc.markStepGraphBoxDependent();
     cc.getPeriodicBoxVectors(boxVectors[0], boxVectors[1], boxVectors[2]);
     setKernelInputs(includeEnergy, includeForces);
 

@@ -39,6 +39,7 @@
 #include <algorithm>
 #include <cmath>
 #include <iterator>
+#include <mutex>
 #include <set>
 #include <assert.h>
 
@@ -57,19 +58,45 @@ static void getCudaPmeParameters(CudaContext& cu, bool& usePmeQueue, bool& useFi
     useFixedPointChargeSpreading = cu.getUseDoublePrecision() || cu.getPlatformData().deterministicForces;
 }
 
+namespace {
+static std::mutex earlyBondedMutex;
+static std::set<const CudaCalcForcesAndEnergyKernel*> earlyBondedActive;
+}
+
 void CudaCalcForcesAndEnergyKernel::initialize(const System& system) {
 }
 
 void CudaCalcForcesAndEnergyKernel::beginComputation(ContextImpl& context, bool includeForces, bool includeEnergy, int groups) {
     cu.setForcesValid(true);
     ContextSelector selector(cu);
-    cu.clearAutoclearBuffers();
+    if (!cu.isCapturingStepGraph())
+        cu.markForcesNotCleanForStepGraph();
+    cu.clearAutoclearBuffers(includeEnergy);
     cu.updateGlobalParamValues();
     for (auto computation : cu.getPreComputations())
         computation->computeForceAndEnergy(includeForces, includeEnergy, groups);
+    bool launchBondedEarly = (bondedQueueInitialized && cu.isCapturingStepGraph() &&
+                              cu.getNumAtoms() < 45000 &&
+                              !includeEnergy && includeForces && cu.hasFastForce() &&
+                              cu.getEnergyParamDerivNames().empty() &&
+                              cu.getBondedUtilities().hasInteractionsForGroups(groups) &&
+                              cu.getNonbondedUtilities().getUseCutoff());
+    if (launchBondedEarly) {
+        bondedStartEvent->enqueue();
+        bondedStartEvent->queueWait(bondedQueue);
+        cu.setCurrentQueue(bondedQueue);
+        cu.getBondedUtilities().computeInteractions(groups, false);
+        bondedDoneEvent->enqueue();
+        cu.restoreDefaultQueue();
+        std::lock_guard<std::mutex> lock(earlyBondedMutex);
+        earlyBondedActive.insert(this);
+    }
     CudaNonbondedUtilities& nb = cu.getNonbondedUtilities();
-    cu.setComputeForceCount(cu.getComputeForceCount()+1);
-    nb.prepareInteractions(groups);
+    if (!cu.isCapturingAnyGraph()) {
+        cu.setComputeForceCount(cu.getComputeForceCount()+1);
+        cu.clearForceNonGraphStep();
+    }
+    nb.prepareInteractions(groups, includeEnergy);
     map<string, double>& derivs = cu.getEnergyParamDerivWorkspace();
     for (auto& param : context.getParameters())
         derivs[param.first] = 0;
@@ -77,11 +104,48 @@ void CudaCalcForcesAndEnergyKernel::beginComputation(ContextImpl& context, bool 
 
 double CudaCalcForcesAndEnergyKernel::finishComputation(ContextImpl& context, bool includeForces, bool includeEnergy, int groups, bool& valid) {
     ContextSelector selector(cu);
-    cu.getBondedUtilities().computeInteractions(groups);
-    cu.getNonbondedUtilities().computeInteractions(groups, includeForces, includeEnergy);
+    if (!bondedQueueInitialized && !cu.isCapturingAnyGraph() && cu.getPlatformData().contexts.size() == 1) {
+        bondedQueueInitialized = true;
+        bondedQueue = cu.createQueue();
+        bondedStartEvent = cu.createEvent();
+        bondedDoneEvent = cu.createEvent();
+    }
+    bool wasEarly = false;
+    {
+        std::lock_guard<std::mutex> lock(earlyBondedMutex);
+        auto it = earlyBondedActive.find(this);
+        if (it != earlyBondedActive.end()) {
+            wasEarly = true;
+            earlyBondedActive.erase(it);
+        }
+    }
+    bool overlapBonded = (!wasEarly && bondedQueueInitialized && !includeEnergy && includeForces && cu.hasFastForce() &&
+                          cu.getEnergyParamDerivNames().empty() &&
+                          cu.getBondedUtilities().hasInteractionsForGroups(groups) &&
+                          cu.getNonbondedUtilities().getUseCutoff());
+    if (wasEarly) {
+        cu.getNonbondedUtilities().computeInteractions(groups, includeForces, false);
+        bondedDoneEvent->queueWait(cu.getCurrentQueue());
+    }
+    else if (overlapBonded) {
+        bondedStartEvent->enqueue();
+        bondedStartEvent->queueWait(bondedQueue);
+        cu.setCurrentQueue(bondedQueue);
+        cu.getBondedUtilities().computeInteractions(groups, false);
+        bondedDoneEvent->enqueue();
+        cu.restoreDefaultQueue();
+        cu.getNonbondedUtilities().computeInteractions(groups, includeForces, false);
+        bondedDoneEvent->queueWait(cu.getCurrentQueue());
+    }
+    else {
+        cu.getBondedUtilities().computeInteractions(groups, includeEnergy);
+        cu.getNonbondedUtilities().computeInteractions(groups, includeForces, includeEnergy);
+    }
     double sum = 0.0;
     for (auto computation : cu.getPostComputations())
         sum += computation->computeForceAndEnergy(includeForces, includeEnergy, groups);
+    if (includeForces && cu.hasFastForce() && (!cu.isCapturingStepGraph() || cu.getIntegrationUtilities().hasVirtualSites()) && !(cu.isCapturingForceEnergyGraph() && cu.isForceEnergyGraphSkipMerge()))
+        cu.mergeFastAndPmeForce();
     cu.getIntegrationUtilities().distributeForcesFromVirtualSites();
     if (includeEnergy)
         sum += cu.reduceEnergy();
@@ -90,10 +154,42 @@ double CudaCalcForcesAndEnergyKernel::finishComputation(ContextImpl& context, bo
     return sum;
 }
 
+bool CudaCalcForcesAndEnergyKernel::supportsForceEnergyGraph() const {
+    return cu.supportsForceEnergyGraph();
+}
+
+bool CudaCalcForcesAndEnergyKernel::hasValidForceEnergyGraph(int groups) const {
+    return cu.hasValidForceEnergyGraph(groups, false);
+}
+
+bool CudaCalcForcesAndEnergyKernel::hasValidForceEnergyGraph(int groups, bool skipMerge) const {
+    return cu.hasValidForceEnergyGraph(groups, skipMerge);
+}
+
+bool CudaCalcForcesAndEnergyKernel::beginForceEnergyGraphCapture(int groups) {
+    return cu.beginForceEnergyGraphCapture(groups, false);
+}
+
+bool CudaCalcForcesAndEnergyKernel::beginForceEnergyGraphCapture(int groups, bool skipMerge) {
+    return cu.beginForceEnergyGraphCapture(groups, skipMerge);
+}
+
+bool CudaCalcForcesAndEnergyKernel::endForceEnergyGraphCapture(double hostEnergy) {
+    return cu.endForceEnergyGraphCapture(hostEnergy);
+}
+
+bool CudaCalcForcesAndEnergyKernel::launchForceEnergyGraphAsync(int slot, double& hostEnergyOut) {
+    return cu.launchForceEnergyGraphAsync(slot, hostEnergyOut);
+}
+
+bool CudaCalcForcesAndEnergyKernel::finishBarostatForceEnergyAsync(double& initialEnergy, double& finalEnergy, double initialHostEnergy, double finalHostEnergy) {
+    return cu.finishBarostatForceEnergyAsync(initialEnergy, finalEnergy, initialHostEnergy, finalHostEnergy);
+}
+
 void CudaCalcNonbondedForceKernel::initialize(const System& system, const NonbondedForce& force) {
     bool usePmeQueue, useFixedPointChargeSpreading;
     getCudaPmeParameters(cu, usePmeQueue, useFixedPointChargeSpreading);
-    commonInitialize(system, force, usePmeQueue, false, useFixedPointChargeSpreading, cu.getPlatformData().useCpuPme);
+    commonInitialize(system, force, usePmeQueue, false, useFixedPointChargeSpreading, cu.getPlatformData().useCpuPme, true);
 }
 
 void CudaCalcConstantPotentialForceKernel::initialize(const System& system, const ConstantPotentialForce& force) {

@@ -895,7 +895,9 @@ private:
 class CommonIntegrateLangevinMiddleStepKernel : public IntegrateLangevinMiddleStepKernel {
 public:
     CommonIntegrateLangevinMiddleStepKernel(std::string name, const Platform& platform, ComputeContext& cc) : IntegrateLangevinMiddleStepKernel(name, platform), cc(cc),
-            hasInitializedKernels(false) {
+            prevTemp(-1.0), prevFriction(-1.0), prevStepSize(-1.0), prevTol(-1.0),
+            hasInitializedKernels(false), hasInitializedFusedKernel(false), useFused(false), rngSeed(0),
+            fusedBlockSize(128), clearInPlaceArgIdx(-1) {
     }
     /**
      * Initialize the kernel, setting up the particle masses.
@@ -911,6 +913,7 @@ public:
      * @param integrator the LangevinMiddleIntegrator this kernel is being used for
      */
     void execute(ContextImpl& context, const LangevinMiddleIntegrator& integrator);
+    int executeBatch(ContextImpl& context, const LangevinMiddleIntegrator& integrator, int maxSteps);
     /**
      * Compute the kinetic energy.
      * 
@@ -920,10 +923,13 @@ public:
     double computeKineticEnergy(ContextImpl& context, const LangevinMiddleIntegrator& integrator);
 private:
     ComputeContext& cc;
-    double prevTemp, prevFriction, prevStepSize;
-    bool hasInitializedKernels;
-    ComputeArray params, oldDelta;
-    ComputeKernel kernel1, kernel2, kernel3;
+    double prevTemp, prevFriction, prevStepSize, prevTol;
+    bool hasInitializedKernels, hasInitializedFusedKernel, useFused;
+    unsigned int rngSeed;
+    int fusedBlockSize, clearInPlaceArgIdx;
+    ComputeArray params, fusedParams, oldDelta, rngStepBuf, doneBlocksBuf;
+    ComputeArray dummyInt4, dummyFloat4, dummyMixed4, dummyInt;
+    ComputeKernel kernel1, kernel2, kernel3, fusedKernel, advanceRngStepKernel;
 };
 
 /**
@@ -1278,7 +1284,7 @@ private:
 class CommonApplyMonteCarloBarostatKernel : public ApplyMonteCarloBarostatKernel {
 public:
     CommonApplyMonteCarloBarostatKernel(std::string name, const Platform& platform, ComputeContext& cc) : ApplyMonteCarloBarostatKernel(name, platform), cc(cc),
-            hasInitializedKernels(false) {
+            hasInitializedKernels(false), savedCorrectionAndOffsets(true), hasAsyncKernels(false), hasInitializedAsyncKernels(false), asyncStateUploaded(false), lastHostBoxVersion(0) {
     }
     /**
      * Initialize the kernel.
@@ -1327,14 +1333,22 @@ public:
      *                   equal the number of components passed to initialize().
      */
     void computeKineticEnergy(ContextImpl& context, std::vector<double>& ke);
+    bool tryAsyncStep(ContextImpl& context, int groups, double pressure, double kT, int numMolecules,
+            double u1, double u2, double& volumeScale, int& numAttempted, int& numAccepted);
 private:
+    void ensureMoleculesInitialized(ContextImpl& context);
     ComputeContext& cc;
-    bool hasInitializedKernels, rigidMolecules, atomsWereReordered;
-    int numMolecules, components;
-    ComputeArray savedPositions, savedFloatForces, savedLongForces, savedVelocities;
-    ComputeArray moleculeAtoms, moleculeStartIndex;
+    bool hasInitializedKernels, rigidMolecules, atomsWereReordered, savedCorrectionAndOffsets;
+    bool hasAsyncKernels, hasInitializedAsyncKernels, asyncStateUploaded;
+    unsigned long long lastHostBoxVersion;
+    int numMolecules, numSmallMolecules, numLargeMolecules, components;
+    ComputeArray savedPositions, savedPosqCorrection, savedFloatForces, savedLongForces, savedVelocities;
+    ComputeArray savedPosCellOffsets, savedAtomOrder;
+    ComputeArray savedFastForce, savedPmeForce, barostatStateD, barostatStateI, asyncMaxCounts;
+    ComputeArray moleculeAtoms, moleculeStartIndex, smallMoleculeIndices, largeMoleculeIndices;
     std::vector<ComputeArray> energyBuffers;
-    ComputeKernel kernel, kineticEnergyKernel;
+    ComputeKernel kernel, largeMoleculesKernel, kineticEnergyKernel;
+    ComputeKernel asyncSaveProposeKernel, asyncScaleSmallKernel, asyncScaleLargeKernel, asyncDecideKernel, asyncRestoreKernel;
     std::vector<int> lastAtomOrder;
     std::vector<mm_int4> lastPosCellOffsets;
 };

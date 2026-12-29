@@ -129,7 +129,7 @@ __global__ void assignElementsToBuckets(const DATA_TYPE* __restrict__ data, unsi
     float bucketWidth = (maxValue-minValue)/numBuckets;
     for (unsigned int index = blockDim.x*blockIdx.x+threadIdx.x; index < length; index += blockDim.x*gridDim.x) {
         float key = (float) getValue(data[index]);
-        unsigned int bucketIndex = min((unsigned int) ((key-minValue)/bucketWidth), numBuckets-1);
+        unsigned int bucketIndex = (bucketWidth > 0.0f ? min((unsigned int) ((key-minValue)/bucketWidth), numBuckets-1) : 0);
         offsetInBucket[index] = atomicAdd(&bucketOffset[bucketIndex], 1);
         bucketOfElement[index] = bucketIndex;
     }

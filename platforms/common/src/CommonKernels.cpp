@@ -113,10 +113,11 @@ void CommonUpdateStateDataKernel::getPositions(ContextImpl& context, vector<Vec3
     
     // Filling in the output array is done in parallel for speed.
     
+    const vector<int>& order = cc.getAtomIndex();
+    const vector<mm_int4>& cellOffsets = cc.getPosCellOffsetsConst();
     cc.getThreadPool().execute([&] (ThreadPool& threads, int threadIndex) {
         // Compute the position of each particle to return to the user.  This is done in parallel for speed.
         
-        const vector<int>& order = cc.getAtomIndex();
         int numParticles = cc.getNumAtoms();
         Vec3 boxVectors[3];
         cc.getPeriodicBoxVectors(boxVectors[0], boxVectors[1], boxVectors[2]);
@@ -127,7 +128,7 @@ void CommonUpdateStateDataKernel::getPositions(ContextImpl& context, vector<Vec3
             mm_double4* posq = (mm_double4*) cc.getPinnedBuffer();
             for (int i = start; i < end; ++i) {
                 mm_double4 pos = posq[i];
-                mm_int4 offset = cc.getPosCellOffsets()[i];
+                mm_int4 offset = cellOffsets[i];
                 positions[order[i]] = Vec3(pos.x, pos.y, pos.z)-boxVectors[0]*offset.x-boxVectors[1]*offset.y-boxVectors[2]*offset.z;
             }
         }
@@ -136,7 +137,7 @@ void CommonUpdateStateDataKernel::getPositions(ContextImpl& context, vector<Vec3
             for (int i = start; i < end; ++i) {
                 mm_float4 pos1 = posq[i];
                 mm_float4 pos2 = posCorrection[i];
-                mm_int4 offset = cc.getPosCellOffsets()[i];
+                mm_int4 offset = cellOffsets[i];
                 positions[order[i]] = Vec3((double)pos1.x+(double)pos2.x, (double)pos1.y+(double)pos2.y, (double)pos1.z+(double)pos2.z)-boxVectors[0]*offset.x-boxVectors[1]*offset.y-boxVectors[2]*offset.z;
             }
         }
@@ -144,7 +145,7 @@ void CommonUpdateStateDataKernel::getPositions(ContextImpl& context, vector<Vec3
             mm_float4* posq = (mm_float4*) cc.getPinnedBuffer();
             for (int i = start; i < end; ++i) {
                 mm_float4 pos = posq[i];
-                mm_int4 offset = cc.getPosCellOffsets()[i];
+                mm_int4 offset = cellOffsets[i];
                 positions[order[i]] = Vec3(pos.x, pos.y, pos.z)-boxVectors[0]*offset.x-boxVectors[1]*offset.y-boxVectors[2]*offset.z;
             }
         }
@@ -194,8 +195,7 @@ void CommonUpdateStateDataKernel::setPositions(ContextImpl& context, const vecto
             posCorrection[i] = mm_float4(0.0f, 0.0f, 0.0f, 0.0f);
         cc.getPosqCorrection().upload(posCorrection);
     }
-    for (auto& offset : cc.getPosCellOffsets())
-        offset = mm_int4(0, 0, 0, 0);
+    cc.clearPosCellOffsets();
     cc.reorderAtoms();
 }
 
@@ -258,8 +258,10 @@ void CommonUpdateStateDataKernel::computeShiftedVelocities(ContextImpl& context,
 
 void CommonUpdateStateDataKernel::getForces(ContextImpl& context, vector<Vec3>& forces) {
     ContextSelector selector(cc);
+    if (cc.hasFastForce())
+        cc.mergeFastAndPmeForce();
     long long* force = (long long*) cc.getPinnedBuffer();
-    cc.getLongForceBuffer().download(force);
+    cc.getRawLongForceBuffer().download(force);
     const vector<int>& order = cc.getAtomIndex();
     int numParticles = context.getSystem().getNumParticles();
     int paddedNumParticles = cc.getPaddedNumAtoms();
@@ -304,12 +306,19 @@ void CommonUpdateStateDataKernel::getPeriodicBoxVectors(ContextImpl& context, Ve
 void CommonUpdateStateDataKernel::setPeriodicBoxVectors(ContextImpl& context, const Vec3& a, const Vec3& b, const Vec3& c) {
     if (!cc.getBoxIsTriclinic() && (b[0] != 0 || c[0] != 0 || c[1] != 0))
         throw OpenMMException("The box shape has changed from rectangular to triclinic.  To do this, you must call setDefaultPeriodicBoxVectors() on the System to specify a triclinic default box, then reinitialize the Context.");
+    if (cc.hasDevicePosCellOffsets() && cc.getNumContexts() == 1) {
+        Vec3 oldBox[3];
+        cc.getPeriodicBoxVectors(oldBox[0], oldBox[1], oldBox[2]);
+        cc.unwrapPositionsOnDevice(oldBox[0], oldBox[1], oldBox[2]);
+        cc.setPeriodicBoxVectors(a, b, c);
+        return;
+    }
 
     // If any particles have been wrapped to the first periodic box, we need to unwrap them
     // to avoid changing their positions.
 
     vector<Vec3> positions;
-    for (auto offset : cc.getPosCellOffsets()) {
+    for (auto offset : cc.getPosCellOffsetsConst()) {
         if (offset.x != 0 || offset.y != 0 || offset.z != 0) {
             getPositions(context, positions);
             break;
@@ -346,7 +355,7 @@ void CommonUpdateStateDataKernel::createCheckpoint(ContextImpl& context, ostream
     cc.getVelm().download(buffer);
     stream.write(buffer, cc.getVelm().getSize()*cc.getVelm().getElementSize());
     stream.write((char*) &cc.getAtomIndex()[0], sizeof(int)*cc.getAtomIndex().size());
-    stream.write((char*) &cc.getPosCellOffsets()[0], sizeof(mm_int4)*cc.getPosCellOffsets().size());
+    stream.write((char*) &cc.getPosCellOffsetsConst()[0], sizeof(mm_int4)*cc.getPosCellOffsetsConst().size());
     Vec3 boxVectors[3];
     cc.getPeriodicBoxVectors(boxVectors[0], boxVectors[1], boxVectors[2]);
     stream.write((char*) boxVectors, 3*sizeof(Vec3));
@@ -376,6 +385,7 @@ void CommonUpdateStateDataKernel::loadCheckpoint(ContextImpl& context, istream& 
         ctx->setTime(time);
         ctx->setStepCount(stepCount);
         ctx->setStepsSinceReorder(stepsSinceReorder);
+        ctx->markAtomOrderChanged();
     }
     char* buffer = (char*) cc.getPinnedBuffer();
     stream.read(buffer, cc.getPosq().getSize()*cc.getPosq().getElementSize());
@@ -2809,19 +2819,62 @@ void CommonIntegrateLangevinMiddleStepKernel::initialize(const System& system, c
     cc.initializeContexts();
     ContextSelector selector(cc);
     cc.getIntegrationUtilities().initRandomNumberGenerator(integrator.getRandomNumberSeed());
-    ComputeProgram program = cc.compileProgram(CommonKernelSources::langevinMiddle);
+    rngSeed = (unsigned int) integrator.getRandomNumberSeed();
+    if (rngSeed == 0)
+        rngSeed = (unsigned int) osrngseed();
+    useFused = (!cc.getIsCPU() && cc.getIntegrationUtilities().canUseFusedLangevinMiddle());
+    IntegrationUtilities& integration = cc.getIntegrationUtilities();
+    int numSettleInit = integration.getNumSettleClusters();
+    int numShakeInit = integration.getNumShakeClusters();
+    int numUnconstrainedInit = integration.getNumUnconstrainedAtoms();
+    int totalWorkInit = ((numShakeInit + 31) & ~31) + ((numSettleInit + 31) & ~31) + numUnconstrainedInit;
+    fusedBlockSize = min((totalWorkInit < 45000 ? 64 : 128), cc.getMaxThreadBlockSize());
+    map<string, string> defines;
+    if (cc.hasFastForce())
+        defines["USE_FAST_FORCE"] = "1";
+    defines["HAS_SETTLE"] = (numSettleInit > 0 ? "1" : "0");
+    defines["HAS_SHAKE"] = (numShakeInit > 0 ? "1" : "0");
+    defines["HAS_UNCONSTRAINED"] = (numUnconstrainedInit > 0 ? "1" : "0");
+    defines["LM_BLOCK_SIZE"] = cc.intToString(fusedBlockSize);
+    ComputeProgram program = cc.compileProgram(CommonKernelSources::langevinMiddle, defines);
     kernel1 = program->createKernel("integrateLangevinMiddlePart1");
     kernel2 = program->createKernel("integrateLangevinMiddlePart2");
     kernel3 = program->createKernel("integrateLangevinMiddlePart3");
+    if (useFused) {
+        fusedKernel = program->createKernel("integrateLangevinMiddleFused");
+        advanceRngStepKernel = program->createKernel("advanceRngStep");
+        rngStepBuf.initialize<unsigned long long>(cc, 1, "rngStepBuf");
+        unsigned long long zero = 0;
+        rngStepBuf.upload(&zero);
+        advanceRngStepKernel->addArg(rngStepBuf);
+        if (cc.hasFastForce()) {
+            advanceRngStepKernel->addArg(cc.getCMStateBuffer());
+            doneBlocksBuf.initialize<int>(cc, 1, "lmDoneBlocksBuf");
+            int zeroDone = 0;
+            doneBlocksBuf.upload(&zeroDone);
+        }
+    }
     if (cc.getUseDoublePrecision() || cc.getUseMixedPrecision()) {
         params.initialize<double>(cc, 2, "langevinMiddleParams");
+        fusedParams.initialize<double>(cc, 6, "langevinMiddleFusedParams");
         oldDelta.initialize<mm_double4>(cc, cc.getPaddedNumAtoms(), "oldDelta");
+        if (useFused)
+            dummyMixed4.initialize<mm_double4>(cc, 1, "dummyMixed4");
     }
     else {
         params.initialize<float>(cc, 2, "langevinMiddleParams");
+        fusedParams.initialize<float>(cc, 6, "langevinMiddleFusedParams");
         oldDelta.initialize<mm_float4>(cc, cc.getPaddedNumAtoms(), "oldDelta");
+        if (useFused)
+            dummyMixed4.initialize<mm_float4>(cc, 1, "dummyMixed4");
+    }
+    if (useFused) {
+        dummyInt4.initialize<mm_int4>(cc, 1, "dummyInt4");
+        dummyFloat4.initialize<mm_float4>(cc, 1, "dummyFloat4");
+        dummyInt.initialize<int>(cc, 1, "dummyInt");
     }
     prevStepSize = -1.0;
+    prevTol = -1.0;
 }
 
 void CommonIntegrateLangevinMiddleStepKernel::execute(ContextImpl& context, const LangevinMiddleIntegrator& integrator) {
@@ -2829,6 +2882,85 @@ void CommonIntegrateLangevinMiddleStepKernel::execute(ContextImpl& context, cons
     IntegrationUtilities& integration = cc.getIntegrationUtilities();
     int numAtoms = cc.getNumAtoms();
     int paddedNumAtoms = cc.getPaddedNumAtoms();
+    double temperature = integrator.getTemperature();
+    double friction = integrator.getFriction();
+    double stepSize = integrator.getStepSize();
+    double tol = integrator.getConstraintTolerance();
+    integration.setNextStepSize(stepSize);
+    bool canRunFused = (useFused && (cc.getUseDoublePrecision() || tol >= 1e-6));
+    if (canRunFused) {
+        int numSettle = integration.getNumSettleClusters();
+        int numShake = integration.getNumShakeClusters();
+        int numUnconstrained = integration.getNumUnconstrainedAtoms();
+        if (!hasInitializedFusedKernel) {
+            hasInitializedFusedKernel = true;
+            int argIdx = 0;
+            fusedKernel->addArg(numSettle); argIdx++;
+            fusedKernel->addArg(numShake); argIdx++;
+            fusedKernel->addArg(numUnconstrained); argIdx++;
+            fusedKernel->addArg(paddedNumAtoms); argIdx++;
+            fusedKernel->addArg(cc.getPosq()); argIdx++;
+            if (cc.getUseMixedPrecision()) {
+                fusedKernel->addArg(cc.getPosqCorrection()); argIdx++;
+            }
+            fusedKernel->addArg(cc.getVelm()); argIdx++;
+            fusedKernel->addArg(cc.getRawLongForceBuffer()); argIdx++;
+            if (cc.hasFastForce()) {
+                fusedKernel->addArg(cc.getFastForce()); argIdx++;
+                fusedKernel->addArg(cc.getPmeForce()); argIdx++;
+                fusedKernel->addArg(cc.getLongForceDirty()); argIdx++;
+                clearInPlaceArgIdx = argIdx;
+                fusedKernel->addArg(0); argIdx++;
+            }
+            fusedKernel->addArg(fusedParams); argIdx++;
+            fusedKernel->addArg(numSettle > 0 ? integration.getSettleAtoms() : (ArrayInterface&) dummyInt4); argIdx++;
+            fusedKernel->addArg(numSettle > 0 ? integration.getSettlePrecomp() : (ArrayInterface&) dummyMixed4); argIdx++;
+            fusedKernel->addArg(numShake > 0 ? integration.getShakeAtoms() : (ArrayInterface&) dummyInt4); argIdx++;
+            fusedKernel->addArg(numShake > 0 ? integration.getShakeParams() : (ArrayInterface&) dummyFloat4); argIdx++;
+            fusedKernel->addArg(numUnconstrained > 0 ? integration.getUnconstrainedAtoms() : (ArrayInterface&) dummyInt); argIdx++;
+            fusedKernel->addArg(rngSeed); argIdx++;
+            fusedKernel->addArg(rngStepBuf); argIdx++;
+            if (cc.hasFastForce()) {
+                fusedKernel->addArg(cc.getCMStateBuffer()); argIdx++;
+                fusedKernel->addArg(doneBlocksBuf); argIdx++;
+            }
+        }
+        if (temperature != prevTemp || friction != prevFriction || stepSize != prevStepSize || tol != prevTol) {
+            double kT = BOLTZ*temperature;
+            double vscale = exp(-stepSize*friction);
+            double noisescale = sqrt(kT*(1-vscale*vscale));
+            vector<double> fp(6);
+            fp[0] = vscale;
+            fp[1] = noisescale;
+            fp[2] = stepSize;
+            fp[3] = 1.0/stepSize;
+            fp[4] = tol;
+            fp[5] = stepSize/(double) 0x100000000;
+            fusedParams.upload(fp, true);
+            prevTemp = temperature;
+            prevFriction = friction;
+            prevStepSize = stepSize;
+            prevTol = tol;
+        }
+        int clearInPlace = (cc.hasFastForce() && cc.canSkipStepGraphForceClear() ? 1 : 0);
+        if (clearInPlaceArgIdx >= 0)
+            fusedKernel->setArg(clearInPlaceArgIdx, clearInPlace);
+        int totalWork = ((numShake + 31) & ~31) + ((numSettle + 31) & ~31) + numUnconstrained;
+        if (totalWork > 0)
+            fusedKernel->execute(totalWork, fusedBlockSize);
+        if (!cc.hasFastForce() || totalWork <= 0)
+            advanceRngStepKernel->execute(1, 1);
+        integration.computeVirtualSites();
+        cc.setTime(cc.getTime()+stepSize);
+        cc.setStepCount(cc.getStepCount()+1);
+        cc.reorderAtoms();
+        if (clearInPlace && !cc.getAtomsWereReordered())
+            cc.markForcesCleanForStepGraph();
+        else
+            cc.markForcesNotCleanForStepGraph();
+        flushPeriodically(cc);
+        return;
+    }
     if (!hasInitializedKernels) {
         hasInitializedKernels = true;
         kernel1->addArg(numAtoms);
@@ -2853,10 +2985,6 @@ void CommonIntegrateLangevinMiddleStepKernel::execute(ContextImpl& context, cons
         if (cc.getUseMixedPrecision())
             kernel3->addArg(cc.getPosqCorrection());
     }
-    double temperature = integrator.getTemperature();
-    double friction = integrator.getFriction();
-    double stepSize = integrator.getStepSize();
-    cc.getIntegrationUtilities().setNextStepSize(stepSize);
     if (temperature != prevTemp || friction != prevFriction || stepSize != prevStepSize) {
         // Calculate the integration parameters.
 
@@ -2876,9 +3004,9 @@ void CommonIntegrateLangevinMiddleStepKernel::execute(ContextImpl& context, cons
 
     kernel2->setArg(7, integration.prepareRandomNumbers(cc.getPaddedNumAtoms()));
     kernel1->execute(numAtoms);
-    integration.applyVelocityConstraints(integrator.getConstraintTolerance());
+    integration.applyVelocityConstraints(tol);
     kernel2->execute(numAtoms);
-    integration.applyConstraints(integrator.getConstraintTolerance());
+    integration.applyConstraints(tol);
     kernel3->execute(numAtoms);
     integration.computeVirtualSites();
 
@@ -2891,6 +3019,66 @@ void CommonIntegrateLangevinMiddleStepKernel::execute(ContextImpl& context, cons
     // Reduce UI lag.
 
     flushPeriodically(cc);
+}
+
+int CommonIntegrateLangevinMiddleStepKernel::executeBatch(ContextImpl& context, const LangevinMiddleIntegrator& integrator, int maxSteps) {
+    double temperature = integrator.getTemperature();
+    double friction = integrator.getFriction();
+    double stepSize = integrator.getStepSize();
+    double tol = integrator.getConstraintTolerance();
+    if (!useFused || !hasInitializedFusedKernel || (!cc.getUseDoublePrecision() && tol < 1e-6) || !cc.supportsStepGraph())
+        return 0;
+    ContextSelector selector(cc);
+    IntegrationUtilities& integration = cc.getIntegrationUtilities();
+    integration.setNextStepSize(stepSize);
+    if (temperature != prevTemp || friction != prevFriction || stepSize != prevStepSize || tol != prevTol) {
+        double kT = BOLTZ*temperature;
+        double vscale = exp(-stepSize*friction);
+        double noisescale = sqrt(kT*(1-vscale*vscale));
+        vector<double> fp(6);
+        fp[0] = vscale;
+        fp[1] = noisescale;
+        fp[2] = stepSize;
+        fp[3] = 1.0/stepSize;
+        fp[4] = tol;
+        fp[5] = stepSize/(double) 0x100000000;
+        fusedParams.upload(fp, true);
+        prevTemp = temperature;
+        prevFriction = friction;
+        prevStepSize = stepSize;
+        prevTol = tol;
+    }
+    int batch = min(maxSteps, cc.getMaxGraphBatchSteps());
+    if (batch < 2)
+        return 0;
+    int groups = integrator.getIntegrationForceGroups();
+    if (!cc.hasValidStepGraph(groups)) {
+        if (!cc.beginStepGraphCapture(groups))
+            return 0;
+        context.executeGraphUpdateState();
+        context.calcForcesAndEnergy(true, false, groups);
+        int numSettle = integration.getNumSettleClusters();
+        int numShake = integration.getNumShakeClusters();
+        int numUnconstrained = integration.getNumUnconstrainedAtoms();
+        int clearInPlace = (cc.hasFastForce() && cc.canSkipStepGraphForceClear() ? 1 : 0);
+        if (clearInPlaceArgIdx >= 0)
+            fusedKernel->setArg(clearInPlaceArgIdx, clearInPlace);
+        int totalWork = ((numShake + 31) & ~31) + ((numSettle + 31) & ~31) + numUnconstrained;
+        if (totalWork > 0)
+            fusedKernel->execute(totalWork, fusedBlockSize);
+        if (!cc.hasFastForce() || totalWork <= 0)
+            advanceRngStepKernel->execute(1, 1);
+        integration.computeVirtualSites();
+        if (!cc.endStepGraphCapture())
+            return 0;
+    }
+    if (cc.hasFusedCMMotion())
+        cc.prepareFusedCMMotion();
+    cc.launchStepGraph(batch);
+    if (cc.hasFusedCMMotion())
+        cc.clearFusedCMVel();
+    cc.advanceGraphBatchCounters(batch, stepSize);
+    return batch;
 }
 
 double CommonIntegrateLangevinMiddleStepKernel::computeKineticEnergy(ContextImpl& context, const LangevinMiddleIntegrator& integrator) {
@@ -3378,8 +3566,10 @@ void CommonRemoveCMMotionKernel::initialize(const System& system, const CMMotion
     double totalMass = 0.0;
     for (int i = 0; i < numAtoms; i++)
         totalMass += system.getParticleMass(i);
+    double invTotalMass = (totalMass == 0 ? 0.0 : 1.0/totalMass);
+    cc.registerCMMotionRemover(invTotalMass);
     map<string, string> defines;
-    defines["INVERSE_TOTAL_MASS"] = cc.doubleToString(totalMass == 0 ? 0.0 : 1.0/totalMass);
+    defines["INVERSE_TOTAL_MASS"] = cc.doubleToString(invTotalMass);
     ComputeProgram program = cc.compileProgram(CommonKernelSources::removeCM, defines);
     kernel1 = program->createKernel("calcCenterOfMassMomentum");
     kernel1->addArg(numAtoms);
@@ -3392,9 +3582,12 @@ void CommonRemoveCMMotionKernel::initialize(const System& system, const CMMotion
 }
 
 void CommonRemoveCMMotionKernel::execute(ContextImpl& context) {
+    if (cc.isCapturingStepGraph() && cc.hasFusedCMMotion())
+        return;
     ContextSelector selector(cc);
-    kernel1->execute(cc.getNumAtoms(), 64);
-    kernel2->execute(cc.getNumAtoms(), 64);
+    int blockSize = min(256, cc.getMaxThreadBlockSize());
+    kernel1->execute(cc.getNumAtoms(), blockSize);
+    kernel2->execute(cc.getNumAtoms(), blockSize);
 }
 
 class CommonCalcRMSDForceKernel::ForceInfo : public ComputeForceInfo {
@@ -3945,8 +4138,14 @@ void CommonApplyMonteCarloBarostatKernel::initialize(const System& system, const
     this->rigidMolecules = rigidMolecules;
     ContextSelector selector(cc);
     savedPositions.initialize(cc, cc.getPaddedNumAtoms(), cc.getUseDoublePrecision() ? sizeof(mm_double4) : sizeof(mm_float4), "savedPositions");
+    if (cc.getUseMixedPrecision())
+        savedPosqCorrection.initialize<mm_float4>(cc, cc.getPaddedNumAtoms(), "savedPosqCorrection");
     savedVelocities.initialize(cc, cc.getPaddedNumAtoms(), cc.getUseDoublePrecision() || cc.getUseMixedPrecision() ? sizeof(mm_double4) : sizeof(mm_float4), "savedVelocities");
     savedLongForces.initialize<long long>(cc, cc.getPaddedNumAtoms()*3, "savedLongForces");
+    if (cc.hasDevicePosCellOffsets()) {
+        savedPosCellOffsets.initialize<mm_int4>(cc, cc.getPaddedNumAtoms(), "savedPosCellOffsets");
+        savedAtomOrder.initialize<int>(cc, cc.getPaddedNumAtoms(), "savedAtomOrder");
+    }
     try {
         cc.getFloatForceBuffer(); // This will throw an exception on the CUDA platform.
         savedFloatForces.initialize(cc, cc.getPaddedNumAtoms(), cc.getUseDoublePrecision() ? sizeof(mm_double4) : sizeof(mm_float4), "savedForces");
@@ -3963,66 +4162,118 @@ void CommonApplyMonteCarloBarostatKernel::initialize(const System& system, const
     map<string, string> defines;
     defines["WORK_GROUP_SIZE"] = cc.intToString(cc.ThreadBlockSize);
     defines["COMPONENTS"] = cc.intToString(components);
+    if (cc.hasDeviceBoxFloat() && cc.hasFastForce() && components == 1) {
+        defines["SUPPORTS_GPU_ASYNC_BAROSTAT"] = "1";
+        hasAsyncKernels = true;
+    }
     ComputeProgram program = cc.compileProgram(CommonKernelSources::monteCarloBarostat, defines);
     kernel = program->createKernel("scalePositions");
+    largeMoleculesKernel = program->createKernel("scaleLargeMolecules");
     kineticEnergyKernel = program->createKernel("computeMolecularKineticEnergy");
+    if (hasAsyncKernels) {
+        asyncSaveProposeKernel = program->createKernel("barostatSaveAndPropose");
+        asyncScaleSmallKernel = program->createKernel("scalePositionsDeviceScale");
+        asyncScaleLargeKernel = program->createKernel("scaleLargeMoleculesDeviceScale");
+        asyncDecideKernel = program->createKernel("barostatDecide");
+        asyncRestoreKernel = program->createKernel("barostatConditionalRestore");
+    }
+}
+
+void CommonApplyMonteCarloBarostatKernel::ensureMoleculesInitialized(ContextImpl& context) {
+    if (hasInitializedKernels)
+        return;
+    hasInitializedKernels = true;
+
+    // Create the arrays with the molecule definitions.
+
+    vector<vector<int> > molecules;
+    if (rigidMolecules)
+        molecules = context.getMolecules();
+    else {
+        molecules.resize(cc.getNumAtoms());
+        for (int i = 0; i < molecules.size(); i++)
+            molecules[i].push_back(i);
+    }
+    numMolecules = molecules.size();
+    moleculeAtoms.initialize<int>(cc, cc.getNumAtoms(), "moleculeAtoms");
+    moleculeStartIndex.initialize<int>(cc, numMolecules+1, "moleculeStartIndex");
+    vector<int> atoms(moleculeAtoms.getSize());
+    vector<int> startIndex(moleculeStartIndex.getSize());
+    vector<int> smallIndices, largeIndices;
+    int index = 0;
+    for (int i = 0; i < numMolecules; i++) {
+        startIndex[i] = index;
+        for (int molecule : molecules[i])
+            atoms[index++] = molecule;
+        if ((int) molecules[i].size() > 32)
+            largeIndices.push_back(i);
+        else
+            smallIndices.push_back(i);
+    }
+    startIndex[numMolecules] = index;
+    moleculeAtoms.upload(atoms);
+    moleculeStartIndex.upload(startIndex);
+    numSmallMolecules = smallIndices.size();
+    numLargeMolecules = largeIndices.size();
+    smallMoleculeIndices.initialize<int>(cc, max(1, numSmallMolecules), "smallMoleculeIndices");
+    largeMoleculeIndices.initialize<int>(cc, max(1, numLargeMolecules), "largeMoleculeIndices");
+    if (numSmallMolecules > 0)
+        smallMoleculeIndices.upload(smallIndices);
+    if (numLargeMolecules > 0)
+        largeMoleculeIndices.upload(largeIndices);
+
+    // Initialize the kernel arguments.
+
+    kernel->addArg();
+    kernel->addArg();
+    kernel->addArg();
+    kernel->addArg(numSmallMolecules);
+    for (int i = 0; i < 5; i++)
+        kernel->addArg();
+    kernel->addArg(cc.getPosq());
+    kernel->addArg(moleculeAtoms);
+    kernel->addArg(moleculeStartIndex);
+    kernel->addArg(smallMoleculeIndices);
+    largeMoleculesKernel->addArg();
+    largeMoleculesKernel->addArg();
+    largeMoleculesKernel->addArg();
+    largeMoleculesKernel->addArg(numLargeMolecules);
+    largeMoleculesKernel->addArg(cc.getPosq());
+    largeMoleculesKernel->addArg(moleculeAtoms);
+    largeMoleculesKernel->addArg(moleculeStartIndex);
+    largeMoleculesKernel->addArg(largeMoleculeIndices);
+    kineticEnergyKernel->addArg(numMolecules);
+    kineticEnergyKernel->addArg(cc.getVelm());
+    kineticEnergyKernel->addArg(moleculeAtoms);
+    kineticEnergyKernel->addArg(moleculeStartIndex);
+    for (int i = 0; i < components; i++)
+        kineticEnergyKernel->addArg(energyBuffers[i]);
 }
 
 void CommonApplyMonteCarloBarostatKernel::saveCoordinates(ContextImpl& context) {
     ContextSelector selector(cc);
-    if (!hasInitializedKernels) {
-        hasInitializedKernels = true;
-
-        // Create the arrays with the molecule definitions.
-
-        vector<vector<int> > molecules;
-        if (rigidMolecules)
-            molecules = context.getMolecules();
-        else {
-            molecules.resize(cc.getNumAtoms());
-            for (int i = 0; i < molecules.size(); i++)
-                molecules[i].push_back(i);
-        }
-        numMolecules = molecules.size();
-        moleculeAtoms.initialize<int>(cc, cc.getNumAtoms(), "moleculeAtoms");
-        moleculeStartIndex.initialize<int>(cc, numMolecules+1, "moleculeStartIndex");
-        vector<int> atoms(moleculeAtoms.getSize());
-        vector<int> startIndex(moleculeStartIndex.getSize());
-        int index = 0;
-        for (int i = 0; i < numMolecules; i++) {
-            startIndex[i] = index;
-            for (int molecule : molecules[i])
-                atoms[index++] = molecule;
-        }
-        startIndex[numMolecules] = index;
-        moleculeAtoms.upload(atoms);
-        moleculeStartIndex.upload(startIndex);
-
-        // Initialize the kernel arguments.
-
-        kernel->addArg();
-        kernel->addArg();
-        kernel->addArg();
-        kernel->addArg(numMolecules);
-        for (int i = 0; i < 5; i++)
-            kernel->addArg();
-        kernel->addArg(cc.getPosq());
-        kernel->addArg(moleculeAtoms);
-        kernel->addArg(moleculeStartIndex);
-        kineticEnergyKernel->addArg(numMolecules);
-        kineticEnergyKernel->addArg(cc.getVelm());
-        kineticEnergyKernel->addArg(moleculeAtoms);
-        kineticEnergyKernel->addArg(moleculeStartIndex);
-        for (int i = 0; i < components; i++)
-            kineticEnergyKernel->addArg(energyBuffers[i]);
-    }
+    ensureMoleculesInitialized(context);
     cc.getPosq().copyTo(savedPositions);
-    cc.getVelm().copyTo(savedVelocities);
-    cc.getLongForceBuffer().copyTo(savedLongForces);
+    savedCorrectionAndOffsets = !(cc.hasDevicePosCellOffsets() && cc.getNumContexts() == 1 && !cc.hasNonZeroPosCellOffsets());
+    if (savedPosqCorrection.isInitialized() && savedCorrectionAndOffsets)
+        cc.getPosqCorrection().copyTo(savedPosqCorrection);
+    if (!(cc.hasDevicePosCellOffsets() && cc.getNumContexts() == 1))
+        cc.getVelm().copyTo(savedVelocities);
+    cc.getRawLongForceBuffer().copyTo(savedLongForces);
     if (savedFloatForces.isInitialized())
         cc.getFloatForceBuffer().copyTo(savedFloatForces);
-    lastPosCellOffsets = cc.getPosCellOffsets();
-    lastAtomOrder = cc.getAtomIndex();
+    if (cc.hasDevicePosCellOffsets()) {
+        if (savedCorrectionAndOffsets) {
+            cc.ensureDevicePosCellOffsetsUpToDate();
+            cc.getPosCellOffsetsArray().copyTo(savedPosCellOffsets);
+        }
+        if (cc.getNumContexts() != 1)
+            cc.getAtomIndexArray().copyTo(savedAtomOrder);
+    }
+    else {
+        lastPosCellOffsets = cc.getPosCellOffsets();
+        lastAtomOrder = cc.getAtomIndex();
+    }
 }
 
 void CommonApplyMonteCarloBarostatKernel::scaleCoordinates(ContextImpl& context, double scaleX, double scaleY, double scaleZ) {
@@ -4030,25 +4281,52 @@ void CommonApplyMonteCarloBarostatKernel::scaleCoordinates(ContextImpl& context,
 
     // check if atoms were reordered from energy evaluation before scaling
     atomsWereReordered = cc.getAtomsWereReordered();
-    kernel->setArg(0, (float) scaleX);
-    kernel->setArg(1, (float) scaleY);
-    kernel->setArg(2, (float) scaleZ);
-    setPeriodicBoxArgs(cc, kernel, 4);
-    kernel->execute(numMolecules);
+    if (numSmallMolecules > 0) {
+        kernel->setArg(0, (float) scaleX);
+        kernel->setArg(1, (float) scaleY);
+        kernel->setArg(2, (float) scaleZ);
+        setPeriodicBoxArgs(cc, kernel, 4);
+        kernel->execute(numSmallMolecules, 256);
+    }
+    if (numLargeMolecules > 0) {
+        largeMoleculesKernel->setArg(0, (float) scaleX);
+        largeMoleculesKernel->setArg(1, (float) scaleY);
+        largeMoleculesKernel->setArg(2, (float) scaleZ);
+        largeMoleculesKernel->execute(numLargeMolecules*256, 256);
+    }
 }
 
 void CommonApplyMonteCarloBarostatKernel::restoreCoordinates(ContextImpl& context) {
     ContextSelector selector(cc);
     savedPositions.copyTo(cc.getPosq());
-    savedVelocities.copyTo(cc.getVelm());
-    savedLongForces.copyTo(cc.getLongForceBuffer());
-    cc.setPosCellOffsets(lastPosCellOffsets);
+    if (savedPosqCorrection.isInitialized() && savedCorrectionAndOffsets)
+        savedPosqCorrection.copyTo(cc.getPosqCorrection());
+    if (!(cc.hasDevicePosCellOffsets() && cc.getNumContexts() == 1))
+        savedVelocities.copyTo(cc.getVelm());
+    savedLongForces.copyTo(cc.getRawLongForceBuffer());
+    cc.markLongForceDirtyOnDevice();
     if (savedFloatForces.isInitialized())
         savedFloatForces.copyTo(cc.getFloatForceBuffer());
-
-    // check if atoms were reordered from energy evaluation before or after scaling
-    if (atomsWereReordered || cc.getAtomsWereReordered())
-        cc.setAtomIndex(lastAtomOrder);
+    if (cc.hasDevicePosCellOffsets()) {
+        if (savedCorrectionAndOffsets) {
+            savedPosCellOffsets.copyTo(cc.getPosCellOffsetsArray());
+            cc.markDevicePosCellOffsetsUpdated();
+        }
+        if (cc.getNumContexts() != 1 && (atomsWereReordered || cc.getAtomsWereReordered())) {
+            savedAtomOrder.copyTo(cc.getAtomIndexArray());
+            cc.markDeviceAtomIndexUpdated();
+            if (!cc.getReorderListeners().empty()) {
+                cc.getAtomIndex();
+                for (auto listener : cc.getReorderListeners())
+                    listener->execute();
+            }
+        }
+    }
+    else {
+        cc.setPosCellOffsets(lastPosCellOffsets);
+        if (atomsWereReordered || cc.getAtomsWereReordered())
+            cc.setAtomIndex(lastAtomOrder);
+    }
 }
 
 void CommonApplyMonteCarloBarostatKernel::computeKineticEnergy(ContextImpl& context, vector<double>& ke) {
@@ -4070,6 +4348,135 @@ void CommonApplyMonteCarloBarostatKernel::computeKineticEnergy(ContextImpl& cont
                 ke[j] += buffer[i];
         }
     }
+}
+
+bool CommonApplyMonteCarloBarostatKernel::tryAsyncStep(ContextImpl& context, int groups, double pressure, double kT, int nMolecules,
+        double u1, double u2, double& volumeScale, int& numAttempted, int& numAccepted) {
+    if (!hasAsyncKernels || components != 1 || !rigidMolecules || !cc.supportsGpuAsyncBarostat())
+        return false;
+    ContextSelector selector(cc);
+    auto syncFallbackState = [&]() {
+        if (asyncStateUploaded) {
+            cc.syncHostBoxFromDevice();
+            double sd[8];
+            int si[8];
+            barostatStateD.download(sd);
+            barostatStateI.download(si);
+            volumeScale = sd[0];
+            numAttempted = si[0];
+            numAccepted = si[1];
+            asyncStateUploaded = false;
+        }
+    };
+    if (!cc.checkAsyncBarostatHeadroom()) {
+        syncFallbackState();
+        return false;
+    }
+    if (!context.ensureBarostatForceEnergyGraph(groups, true)) {
+        syncFallbackState();
+        return false;
+    }
+    ensureMoleculesInitialized(context);
+    int paddedNumAtoms = cc.getPaddedNumAtoms();
+    if (!hasInitializedAsyncKernels) {
+        hasInitializedAsyncKernels = true;
+        savedFastForce.initialize<int>(cc, 3 * paddedNumAtoms, "barostatSavedFastForce");
+        savedPmeForce.initialize<mm_float4>(cc, paddedNumAtoms, "barostatSavedPmeForce");
+        barostatStateD.initialize<double>(cc, 8, "barostatStateD");
+        barostatStateI.initialize<int>(cc, 8, "barostatStateI");
+        asyncMaxCounts.initialize<unsigned int>(cc, 2, "barostatAsyncMaxCounts");
+        int energySumSize = (int) cc.getEnergySumBuffer().getSize();
+
+        asyncSaveProposeKernel->addArg(paddedNumAtoms);
+        asyncSaveProposeKernel->addArg(cc.getPosq());
+        asyncSaveProposeKernel->addArg(savedPositions);
+        asyncSaveProposeKernel->addArg(cc.getFastForce());
+        asyncSaveProposeKernel->addArg(savedFastForce);
+        asyncSaveProposeKernel->addArg(cc.getPmeForce());
+        asyncSaveProposeKernel->addArg(savedPmeForce);
+        asyncSaveProposeKernel->addArg(cc.getRawLongForceBuffer());
+        asyncSaveProposeKernel->addArg(savedLongForces);
+        asyncSaveProposeKernel->addArg(cc.getLongForceDirty());
+        asyncSaveProposeKernel->addArg(cc.getEnergySumBuffer());
+        asyncSaveProposeKernel->addArg(energySumSize);
+        asyncSaveProposeKernel->addArg(cc.getDeviceBoxDouble());
+        asyncSaveProposeKernel->addArg(cc.getDeviceBoxFloat());
+        asyncSaveProposeKernel->addArg(barostatStateD);
+        asyncSaveProposeKernel->addArg(barostatStateI);
+        asyncSaveProposeKernel->addArg(cc.getNonbondedInteractionCount());
+        asyncSaveProposeKernel->addArg(); // arg 17: u1
+
+        asyncScaleSmallKernel->addArg(barostatStateD);
+        asyncScaleSmallKernel->addArg(numSmallMolecules);
+        asyncScaleSmallKernel->addArg(cc.getPosq());
+        asyncScaleSmallKernel->addArg(moleculeAtoms);
+        asyncScaleSmallKernel->addArg(moleculeStartIndex);
+        asyncScaleSmallKernel->addArg(smallMoleculeIndices);
+
+        asyncScaleLargeKernel->addArg(barostatStateD);
+        asyncScaleLargeKernel->addArg(numLargeMolecules);
+        asyncScaleLargeKernel->addArg(cc.getPosq());
+        asyncScaleLargeKernel->addArg(moleculeAtoms);
+        asyncScaleLargeKernel->addArg(moleculeStartIndex);
+        asyncScaleLargeKernel->addArg(largeMoleculeIndices);
+
+        asyncDecideKernel->addArg(cc.getEnergySumBuffer());
+        asyncDecideKernel->addArg(energySumSize);
+        asyncDecideKernel->addArg(cc.getDeviceBoxDouble());
+        asyncDecideKernel->addArg(cc.getDeviceBoxFloat());
+        asyncDecideKernel->addArg(barostatStateD);
+        asyncDecideKernel->addArg(barostatStateI);
+        asyncDecideKernel->addArg(cc.getNonbondedInteractionCount());
+        asyncDecideKernel->addArg(asyncMaxCounts);
+        asyncDecideKernel->addArg(cc.getLongForceDirty());
+        for (int i = 0; i < 8; i++)
+            asyncDecideKernel->addArg(); // args 9..16
+
+        asyncRestoreKernel->addArg(paddedNumAtoms);
+        asyncRestoreKernel->addArg(barostatStateI);
+        asyncRestoreKernel->addArg(cc.getPosq());
+        asyncRestoreKernel->addArg(savedPositions);
+        asyncRestoreKernel->addArg(cc.getFastForce());
+        asyncRestoreKernel->addArg(savedFastForce);
+        asyncRestoreKernel->addArg(cc.getPmeForce());
+        asyncRestoreKernel->addArg(savedPmeForce);
+        asyncRestoreKernel->addArg(cc.getRawLongForceBuffer());
+        asyncRestoreKernel->addArg(savedLongForces);
+    }
+    if (!asyncStateUploaded) {
+        double sd[8] = {volumeScale, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+        int si[8] = {numAttempted, numAccepted, 0, 0, 0, 0, 0, 0};
+        barostatStateD.upload(sd, true);
+        barostatStateI.upload(si, true);
+        asyncStateUploaded = true;
+    }
+    if (!cc.launchForceEnergyGraphGpuOnly(groups)) {
+        syncFallbackState();
+        return false;
+    }
+    asyncSaveProposeKernel->setArg(17, u1);
+    asyncSaveProposeKernel->execute(max(paddedNumAtoms, 256), 256);
+    if (numSmallMolecules > 0)
+        asyncScaleSmallKernel->execute(numSmallMolecules, 256);
+    if (numLargeMolecules > 0)
+        asyncScaleLargeKernel->execute(numLargeMolecules*256, 256);
+    if (!cc.launchForceEnergyGraphGpuOnly(groups)) {
+        syncFallbackState();
+        return false;
+    }
+    asyncDecideKernel->setArg(9, cc.getForceEnergyHostC1());
+    asyncDecideKernel->setArg(10, pressure);
+    asyncDecideKernel->setArg(11, kT);
+    asyncDecideKernel->setArg(12, nMolecules);
+    asyncDecideKernel->setArg(13, u2);
+    asyncDecideKernel->setArg(14, cc.getMinAllowedBoxSize());
+    asyncDecideKernel->setArg(15, cc.getNonbondedMaxTiles());
+    asyncDecideKernel->setArg(16, cc.getNonbondedMaxSinglePairs());
+    asyncDecideKernel->execute(128, 128);
+    asyncRestoreKernel->execute(paddedNumAtoms, 256);
+    cc.enqueueAsyncBarostatCountDownload(asyncMaxCounts);
+    cc.markHostBoxDirty();
+    return true;
 }
 
 class CommonCalcATMForceKernel::ReorderListener : public ComputeContext::ReorderListener {

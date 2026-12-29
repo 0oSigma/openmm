@@ -53,7 +53,7 @@ const static char CHECKPOINT_MAGIC_BYTES[] = "OpenMM Binary Checkpoint\n";
 
 ContextImpl::ContextImpl(Context& owner, const System& system, Integrator& integrator, Platform* platform, const map<string, string>& properties, ContextImpl* originalContext) :
         owner(owner), system(system), integrator(integrator), hasInitializedForces(false), hasSetPositions(false), integratorIsDeleted(false),
-        lastForceGroups(-1), platform(platform), platformData(NULL) {
+        lastForceGroups(-1), platform(platform), platformData(NULL), barostatForcesValid(false), barostatForceGroups(0), paramsDirty(false) {
     int numParticles = system.getNumParticles();
     if (numParticles == 0)
         throw OpenMMException("Cannot create a Context for a System with no particles");
@@ -228,6 +228,8 @@ void ContextImpl::getPositions(std::vector<Vec3>& positions) {
 }
 
 void ContextImpl::setPositions(const std::vector<Vec3>& positions) {
+    barostatForcesValid = false;
+    paramsDirty = true;
     hasSetPositions = true;
     updateStateDataKernel.getAs<UpdateStateDataKernel>().setPositions(*this, positions);
     integrator.stateChanged(State::Positions);
@@ -259,6 +261,8 @@ double ContextImpl::getParameter(std::string name) {
 void ContextImpl::setParameter(std::string name, double value) {
     if (parameters.find(name) == parameters.end())
         throw OpenMMException("Called setParameter() with invalid parameter name: "+name);
+    barostatForcesValid = false;
+    paramsDirty = true;
     parameters[name] = value;
     integrator.stateChanged(State::Parameters);
 }
@@ -278,12 +282,14 @@ void ContextImpl::setPeriodicBoxVectors(const Vec3& a, const Vec3& b, const Vec3
         throw OpenMMException("Second periodic box vector must be in the x-y plane.");
     if (a[0] <= 0.0 || b[1] <= 0.0 || c[2] <= 0.0 || a[0] < 2*fabs(b[0]) || a[0] < 2*fabs(c[0]) || b[1] < 2*fabs(c[1]))
         throw OpenMMException("Periodic box vectors must be in reduced form.");
+    barostatForcesValid = false;
     updateStateDataKernel.getAs<UpdateStateDataKernel>().setPeriodicBoxVectors(*this, a, b, c);
 }
 
 void ContextImpl::applyConstraints(double tol) {
     if (!hasSetPositions)
         throw OpenMMException("Particle positions have not been set");
+    barostatForcesValid = false;
     applyConstraintsKernel.getAs<ApplyConstraintsKernel>().apply(*this, tol);
 }
 
@@ -294,12 +300,15 @@ void ContextImpl::applyVelocityConstraints(double tol) {
 }
 
 void ContextImpl::computeVirtualSites() {
+    barostatForcesValid = false;
     virtualSitesKernel.getAs<VirtualSitesKernel>().computePositions(*this);
 }
 
 double ContextImpl::calcForcesAndEnergy(bool includeForces, bool includeEnergy, int groups) {
     if (!hasSetPositions)
         throw OpenMMException("Particle positions have not been set");
+    barostatForcesValid = false;
+    paramsDirty = false;
     lastForceGroups = groups;
     CalcForcesAndEnergyKernel& kernel = initializeForcesKernel.getAs<CalcForcesAndEnergyKernel>();
     while (true) {
@@ -312,6 +321,58 @@ double ContextImpl::calcForcesAndEnergy(bool includeForces, bool includeEnergy, 
         if (valid)
             return energy;
     }
+}
+
+bool ContextImpl::ensureBarostatForceEnergyGraph(int groups, bool skipMerge) {
+    if (!hasSetPositions || paramsDirty)
+        return false;
+    CalcForcesAndEnergyKernel& kernel = initializeForcesKernel.getAs<CalcForcesAndEnergyKernel>();
+    if (!kernel.supportsForceEnergyGraph())
+        return false;
+    if (!kernel.hasValidForceEnergyGraph(groups, skipMerge)) {
+        if (!kernel.beginForceEnergyGraphCapture(groups, skipMerge))
+            return false;
+        double hostE = 0.0;
+        kernel.beginComputation(*this, true, true, groups);
+        for (auto force : forceImpls)
+            hostE += force->calcForcesAndEnergy(*this, true, true, groups);
+        bool valid = true;
+        kernel.finishComputation(*this, true, true, groups, valid);
+        if (!kernel.endForceEnergyGraphCapture(hostE) || !valid)
+            return false;
+    }
+    lastForceGroups = groups;
+    return true;
+}
+
+bool ContextImpl::launchBarostatForceEnergyAsync(int groups, int slot, double& hostEnergyOut) {
+    if (!hasSetPositions || paramsDirty)
+        return false;
+    CalcForcesAndEnergyKernel& kernel = initializeForcesKernel.getAs<CalcForcesAndEnergyKernel>();
+    if (!kernel.supportsForceEnergyGraph())
+        return false;
+    if (!kernel.hasValidForceEnergyGraph(groups, false)) {
+        if (slot != 0)
+            return false;
+        if (!kernel.beginForceEnergyGraphCapture(groups, false))
+            return false;
+        double hostE = 0.0;
+        kernel.beginComputation(*this, true, true, groups);
+        for (auto force : forceImpls)
+            hostE += force->calcForcesAndEnergy(*this, true, true, groups);
+        bool valid = true;
+        kernel.finishComputation(*this, true, true, groups, valid);
+        if (!kernel.endForceEnergyGraphCapture(hostE) || !valid)
+            return false;
+    }
+    barostatForcesValid = false;
+    lastForceGroups = groups;
+    return kernel.launchForceEnergyGraphAsync(slot, hostEnergyOut);
+}
+
+bool ContextImpl::finishBarostatForceEnergyAsync(double& initialEnergy, double& finalEnergy, double initialHostEnergy, double finalHostEnergy) {
+    CalcForcesAndEnergyKernel& kernel = initializeForcesKernel.getAs<CalcForcesAndEnergyKernel>();
+    return kernel.finishBarostatForceEnergyAsync(initialEnergy, finalEnergy, initialHostEnergy, finalHostEnergy);
 }
 
 int& ContextImpl::getLastForceGroups() {
@@ -327,10 +388,47 @@ void ContextImpl::computeShiftedVelocities(double timeShift, std::vector<Vec3>& 
 }
 
 bool ContextImpl::updateContextState() {
+    barostatForcesValid = false;
     bool forcesInvalid = false;
-    for (auto force : forceImpls)
-        force->updateContextState(*this, forcesInvalid);
+    for (auto force : forceImpls) {
+        bool thisInvalid = false;
+        bool hadBarostatForces = barostatForcesValid;
+        force->updateContextState(*this, thisInvalid);
+        if (thisInvalid) {
+            forcesInvalid = true;
+            if (hadBarostatForces)
+                barostatForcesValid = false;
+        }
+    }
     return forcesInvalid;
+}
+
+int ContextImpl::getMaxGraphBatchSteps() const {
+    if (!hasSetPositions || paramsDirty)
+        return 0;
+    int maxSteps = 1000000;
+    for (auto force : forceImpls) {
+        int s = force->getGraphBatchSteps();
+        if (s < maxSteps)
+            maxSteps = s;
+        if (maxSteps <= 0)
+            return 0;
+    }
+    return maxSteps;
+}
+
+void ContextImpl::executeGraphUpdateState() {
+    for (auto force : forceImpls) {
+        if (force->isGraphUpdateState()) {
+            bool dummy = false;
+            force->updateContextState(*this, dummy);
+        }
+    }
+}
+
+void ContextImpl::advanceGraphBatchSteps(int steps) {
+    for (auto force : forceImpls)
+        force->advanceGraphBatchSteps(steps);
 }
 
 const vector<ForceImpl*>& ContextImpl::getForceImpls() const {
@@ -494,6 +592,8 @@ void ContextImpl::loadCheckpoint(istream& stream) {
     updateStateDataKernel.getAs<UpdateStateDataKernel>().loadCheckpoint(*this, stream);
     integrator.loadCheckpoint(stream);
     hasSetPositions = true;
+    barostatForcesValid = false;
+    paramsDirty = true;
     integrator.stateChanged(State::Positions);
     integrator.stateChanged(State::Velocities);
     integrator.stateChanged(State::Parameters);
@@ -501,6 +601,7 @@ void ContextImpl::loadCheckpoint(istream& stream) {
 }
 
 void ContextImpl::systemChanged() {
+    barostatForcesValid = false;
     integrator.stateChanged(State::Energy);
 }
 

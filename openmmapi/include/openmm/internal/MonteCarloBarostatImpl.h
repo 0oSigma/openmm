@@ -49,6 +49,16 @@ public:
         return owner;
     }
     void updateContextState(ContextImpl& context, bool& forcesInvalid);
+    int getGraphBatchSteps() const {
+        int freq = owner.getFrequency();
+        if (freq == 0)
+            return 1000000;
+        int rem = freq - 1 - step;
+        return rem > 0 ? rem : 0;
+    }
+    void advanceGraphBatchSteps(int steps) {
+        step += steps;
+    }
     double calcForcesAndEnergy(ContextImpl& context, bool includeForces, bool includeEnergy, int groups) {
         // This force doesn't apply forces to particles.
         return 0.0;

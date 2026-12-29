@@ -25,6 +25,7 @@
 #include "openmm/common/BondedUtilities.h"
 #include "openmm/common/ComputeContext.h"
 #include "openmm/OpenMMException.h"
+#include <algorithm>
 #include <iostream>
 
 using namespace OpenMM;
@@ -97,41 +98,88 @@ void BondedUtilities::initialize(const System& system) {
         }
     }
 
-    // Create the kernel.
+    // Create the kernels (force-only and force+energy).
 
-    stringstream s;
-    for (int i = 0; i < (int) prefixCode.size(); i++)
-        s<<prefixCode[i];
-    s<<"KERNEL void computeBondedForces(GLOBAL mm_ulong* RESTRICT forceBuffer, GLOBAL mixed* RESTRICT energyBuffer, GLOBAL const real4* RESTRICT posq, int groups, real4 periodicBoxSize, real4 invPeriodicBoxSize, real4 periodicBoxVecX, real4 periodicBoxVecY, real4 periodicBoxVecZ";
-    for (int force = 0; force < numForces; force++) {
-        for (int i = 0; i < (int) atomIndices[force].size(); i++) {
-            int indexWidth = atomIndices[force][i].getElementSize()/4;
-            string indexType = (indexWidth == 1 ? "unsigned int" : "uint"+context.intToString(indexWidth));
-            s<<", GLOBAL const "<<indexType<<"* RESTRICT atomIndices"<<force<<"_"<<i;
+    const bool useDeviceBox = context.hasDeviceBoxFloat();
+    const bool useFastForce = context.hasFastForce();
+    auto buildKernelSource = [&](const string& name, bool includeEnergy) {
+        stringstream s;
+        s<<"KERNEL void "<<name<<"(GLOBAL mm_ulong* RESTRICT forceBuffer";
+        if (useFastForce)
+            s<<", GLOBAL int* RESTRICT fastForceBuffer, GLOBAL int* RESTRICT longForceDirty";
+        if (useDeviceBox)
+            s<<", GLOBAL mixed* RESTRICT energyBuffer, GLOBAL const real4* RESTRICT posq, int groups, GLOBAL const real4* RESTRICT deviceBox";
+        else
+            s<<", GLOBAL mixed* RESTRICT energyBuffer, GLOBAL const real4* RESTRICT posq, int groups, real4 periodicBoxSize, real4 invPeriodicBoxSize, real4 periodicBoxVecX, real4 periodicBoxVecY, real4 periodicBoxVecZ";
+        for (int force = 0; force < numForces; force++) {
+            for (int i = 0; i < (int) atomIndices[force].size(); i++) {
+                int indexWidth = atomIndices[force][i].getElementSize()/4;
+                string indexType = (indexWidth == 1 ? "unsigned int" : "uint"+context.intToString(indexWidth));
+                s<<", GLOBAL const "<<indexType<<"* RESTRICT atomIndices"<<force<<"_"<<i;
+            }
         }
-    }
-    for (int i = 0; i < (int) arguments.size(); i++)
-        s<<", GLOBAL "<<argTypes[i]<<"* customArg"<<(i+1);
-    if (energyParameterDerivatives.size() > 0)
-        s<<", GLOBAL mixed* RESTRICT energyParamDerivs";
-    s<<") {\n";
-    s<<"mixed energy = 0;\n";
-    for (int i = 0; i < energyParameterDerivatives.size(); i++)
-        s<<"mixed energyParamDeriv"<<i<<" = 0;\n";
-    for (int force = 0; force < numForces; force++)
-        s<<createForceSource(force, forceAtoms[force].size(), forceAtoms[force][0].size(), forceGroup[force], forceSource[force]);
-    s<<"energyBuffer[GLOBAL_ID] += energy;\n";
-    const vector<string>& allParamDerivNames = context.getEnergyParamDerivNames();
-    int numDerivs = allParamDerivNames.size();
-    for (int i = 0; i < energyParameterDerivatives.size(); i++)
-        for (int index = 0; index < numDerivs; index++)
-            if (allParamDerivNames[index] == energyParameterDerivatives[i])
-                s<<"energyParamDerivs[(GLOBAL_ID)*"<<numDerivs<<"+"<<index<<"] += energyParamDeriv"<<i<<";\n";
-    s<<"}\n";
+        for (int i = 0; i < (int) arguments.size(); i++)
+            s<<", GLOBAL "<<argTypes[i]<<"* customArg"<<(i+1);
+        if (energyParameterDerivatives.size() > 0)
+            s<<", GLOBAL mixed* RESTRICT energyParamDerivs";
+        s<<") {\n";
+        if (useDeviceBox) {
+            s<<"real4 periodicBoxSize = deviceBox[0];\n";
+            s<<"real4 invPeriodicBoxSize = deviceBox[1];\n";
+            s<<"real4 periodicBoxVecX = deviceBox[2];\n";
+            s<<"real4 periodicBoxVecY = deviceBox[3];\n";
+            s<<"real4 periodicBoxVecZ = deviceBox[4];\n";
+        }
+        s<<"mixed energy = 0;\n";
+        for (int i = 0; i < energyParameterDerivatives.size(); i++)
+            s<<"mixed energyParamDeriv"<<i<<" = 0;\n";
+        for (int force = 0; force < numForces; force++)
+            s<<createForceSource(force, forceAtoms[force].size(), forceAtoms[force][0].size(), forceGroup[force], forceSource[force]);
+        if (includeEnergy) {
+            if (energyParameterDerivatives.size() > 0) {
+                s<<"energyBuffer[GLOBAL_ID] += energy;\n";
+            }
+            else {
+                s<<"LOCAL mixed tempEnergy[256];\n";
+                s<<"tempEnergy[LOCAL_ID] = energy;\n";
+                s<<"SYNC_THREADS;\n";
+                s<<"for (unsigned int offset = LOCAL_SIZE >> 1; offset > 0; offset >>= 1) {\n";
+                s<<"    if (LOCAL_ID < offset) tempEnergy[LOCAL_ID] += tempEnergy[LOCAL_ID + offset];\n";
+                s<<"    SYNC_THREADS;\n";
+                s<<"}\n";
+                s<<"if (LOCAL_ID == 0) energyBuffer[GROUP_ID] += tempEnergy[0];\n";
+            }
+        }
+        const vector<string>& allParamDerivNames = context.getEnergyParamDerivNames();
+        int numDerivs = allParamDerivNames.size();
+        for (int i = 0; i < energyParameterDerivatives.size(); i++)
+            for (int index = 0; index < numDerivs; index++)
+                if (allParamDerivNames[index] == energyParameterDerivatives[i])
+                    s<<"energyParamDerivs[(GLOBAL_ID)*"<<numDerivs<<"+"<<index<<"] += energyParamDeriv"<<i<<";\n";
+        s<<"}\n";
+        return s.str();
+    };
     map<string, string> defines;
     defines["PADDED_NUM_ATOMS"] = context.intToString(context.getPaddedNumAtoms());
-    ComputeProgram program = context.compileProgram(s.str(), defines);
+    stringstream prefix;
+    if (useFastForce) {
+        prefix<<"static inline DEVICE void addBondedFastForce(unsigned int idx, real f, GLOBAL int* RESTRICT fastForceBuffer, GLOBAL mm_ulong* RESTRICT forceBuffer, GLOBAL int* RESTRICT longForceDirty) {\n";
+        prefix<<"    if (f != 0) {\n";
+        prefix<<"        if (fabsf((float)f) < 4096.0f)\n";
+        prefix<<"            ATOMIC_ADD(&fastForceBuffer[idx], __float2int_rn((float)f * 16384.0f));\n";
+        prefix<<"        else {\n";
+        prefix<<"            ATOMIC_ADD(&forceBuffer[idx], (mm_ulong) realToFixedPoint(f));\n";
+        prefix<<"            if (longForceDirty[0] == 0) longForceDirty[0] = 1;\n";
+        prefix<<"        }\n";
+        prefix<<"    }\n";
+        prefix<<"}\n";
+    }
+    for (int i = 0; i < (int) prefixCode.size(); i++)
+        prefix<<prefixCode[i];
+    string fullSource = prefix.str() + buildKernelSource("computeBondedForces", false) + "\n" + buildKernelSource("computeBondedForcesWithEnergy", true);
+    ComputeProgram program = context.compileProgram(fullSource, defines);
     kernel = program->createKernel("computeBondedForces");
+    energyKernel = program->createKernel("computeBondedForcesWithEnergy");
     forceAtoms.clear();
     forceSource.clear();
 }
@@ -157,52 +205,82 @@ string BondedUtilities::createForceSource(int forceIndex, int numBonds, int numA
         startAtom += indexWidth;
     }
     s<<computeForce<<"\n";
+    const bool useFastForce = context.hasFastForce();
     for (int i = 0; i < numAtoms; i++) {
-        s<<"    ATOMIC_ADD(&forceBuffer[atom"<<(i+1)<<"], (mm_ulong) realToFixedPoint(force"<<(i+1)<<".x));\n";
-        s<<"    ATOMIC_ADD(&forceBuffer[atom"<<(i+1)<<"+PADDED_NUM_ATOMS], (mm_ulong) realToFixedPoint(force"<<(i+1)<<".y));\n";
-        s<<"    ATOMIC_ADD(&forceBuffer[atom"<<(i+1)<<"+PADDED_NUM_ATOMS*2], (mm_ulong) realToFixedPoint(force"<<(i+1)<<".z));\n";
-        s<<"    MEM_FENCE;\n";
+        if (useFastForce) {
+            s<<"    addBondedFastForce(atom"<<(i+1)<<", force"<<(i+1)<<".x, fastForceBuffer, forceBuffer, longForceDirty);\n";
+            s<<"    addBondedFastForce(atom"<<(i+1)<<"+PADDED_NUM_ATOMS, force"<<(i+1)<<".y, fastForceBuffer, forceBuffer, longForceDirty);\n";
+            s<<"    addBondedFastForce(atom"<<(i+1)<<"+PADDED_NUM_ATOMS*2, force"<<(i+1)<<".z, fastForceBuffer, forceBuffer, longForceDirty);\n";
+        }
+        else {
+            s<<"    ATOMIC_ADD(&forceBuffer[atom"<<(i+1)<<"], (mm_ulong) realToFixedPoint(force"<<(i+1)<<".x));\n";
+            s<<"    ATOMIC_ADD(&forceBuffer[atom"<<(i+1)<<"+PADDED_NUM_ATOMS], (mm_ulong) realToFixedPoint(force"<<(i+1)<<".y));\n";
+            s<<"    ATOMIC_ADD(&forceBuffer[atom"<<(i+1)<<"+PADDED_NUM_ATOMS*2], (mm_ulong) realToFixedPoint(force"<<(i+1)<<".z));\n";
+        }
     }
     s<<"}\n";
     return s.str();
 }
 
-void BondedUtilities::computeInteractions(int groups) {
+void BondedUtilities::computeInteractions(int groups, bool includeEnergy) {
     if ((groups&allGroups) == 0)
         return;
+    const bool useDeviceBox = context.hasDeviceBoxFloat();
+    const bool useFastForce = context.hasFastForce();
+    const int argShift = (useFastForce ? 2 : 0);
     if (!hasInitializedKernels) {
         hasInitializedKernels = true;
-        kernel->addArg(context.getLongForceBuffer());
-        kernel->addArg(context.getEnergyBuffer());
-        kernel->addArg(context.getPosq());
-        for (int i = 0; i < 6; i++)
-            kernel->addArg();
-        for (int i = 0; i < (int) atomIndices.size(); i++)
-            for (int j = 0; j < (int) atomIndices[i].size(); j++)
-                kernel->addArg(atomIndices[i][j]);
-        for (int i = 0; i < (int) arguments.size(); i++)
-            kernel->addArg(*arguments[i]);
-        if (energyParameterDerivatives.size() > 0)
-            kernel->addArg(context.getEnergyParamDerivBuffer());
+        auto initArgs = [&](ComputeKernel& k) {
+            k->addArg(context.getRawLongForceBuffer());
+            if (useFastForce) {
+                k->addArg(context.getFastForce());
+                k->addArg(context.getLongForceDirty());
+            }
+            k->addArg(context.getEnergyBuffer());
+            k->addArg(context.getPosq());
+            if (useDeviceBox) {
+                k->addArg();
+                k->addArg(context.getDeviceBoxFloat());
+            }
+            else {
+                for (int i = 0; i < 6; i++)
+                    k->addArg();
+            }
+            for (int i = 0; i < (int) atomIndices.size(); i++)
+                for (int j = 0; j < (int) atomIndices[i].size(); j++)
+                    k->addArg(atomIndices[i][j]);
+            for (int i = 0; i < (int) arguments.size(); i++)
+                k->addArg(*arguments[i]);
+            if (energyParameterDerivatives.size() > 0)
+                k->addArg(context.getEnergyParamDerivBuffer());
+        };
+        initArgs(kernel);
+        initArgs(energyKernel);
     }
     if (!hasInteractions)
         return;
-    kernel->setArg(3, groups);
-    Vec3 a, b, c;
-    context.getPeriodicBoxVectors(a, b, c);
-    if (context.getUseDoublePrecision()) {
-        kernel->setArg(4, mm_double4(a[0], b[1], c[2], 0.0));
-        kernel->setArg(5, mm_double4(1.0/a[0], 1.0/b[1], 1.0/c[2], 0.0));
-        kernel->setArg(6, mm_double4(a[0], a[1], a[2], 0.0));
-        kernel->setArg(7, mm_double4(b[0], b[1], b[2], 0.0));
-        kernel->setArg(8, mm_double4(c[0], c[1], c[2], 0.0));
+    ComputeKernel& activeKernel = (includeEnergy ? energyKernel : kernel);
+    activeKernel->setArg(3 + argShift, groups);
+    if (!useDeviceBox) {
+        if (context.isCapturingAnyGraph())
+            context.markStepGraphBoxDependent();
+        Vec3 a, b, c;
+        context.getPeriodicBoxVectors(a, b, c);
+        if (context.getUseDoublePrecision()) {
+            activeKernel->setArg(4 + argShift, mm_double4(a[0], b[1], c[2], 0.0));
+            activeKernel->setArg(5 + argShift, mm_double4(1.0/a[0], 1.0/b[1], 1.0/c[2], 0.0));
+            activeKernel->setArg(6 + argShift, mm_double4(a[0], a[1], a[2], 0.0));
+            activeKernel->setArg(7 + argShift, mm_double4(b[0], b[1], b[2], 0.0));
+            activeKernel->setArg(8 + argShift, mm_double4(c[0], c[1], c[2], 0.0));
+        }
+        else {
+            activeKernel->setArg(4 + argShift, mm_float4((float) a[0], (float) b[1], (float) c[2], 0.0f));
+            activeKernel->setArg(5 + argShift, mm_float4(1.0f/(float) a[0], 1.0f/(float) b[1], 1.0f/(float) c[2], 0.0f));
+            activeKernel->setArg(6 + argShift, mm_float4((float) a[0], (float) a[1], (float) a[2], 0.0f));
+            activeKernel->setArg(7 + argShift, mm_float4((float) b[0], (float) b[1], (float) b[2], 0.0f));
+            activeKernel->setArg(8 + argShift, mm_float4((float) c[0], (float) c[1], (float) c[2], 0.0f));
+        }
     }
-    else {
-        kernel->setArg(4, mm_float4((float) a[0], (float) b[1], (float) c[2], 0.0f));
-        kernel->setArg(5, mm_float4(1.0f/(float) a[0], 1.0f/(float) b[1], 1.0f/(float) c[2], 0.0f));
-        kernel->setArg(6, mm_float4((float) a[0], (float) a[1], (float) a[2], 0.0f));
-        kernel->setArg(7, mm_float4((float) b[0], (float) b[1], (float) b[2], 0.0f));
-        kernel->setArg(8, mm_float4((float) c[0], (float) c[1], (float) c[2], 0.0f));
-    }
-    kernel->execute(maxBonds);
+    int blockSize = (energyParameterDerivatives.size() > 0 ? ComputeContext::ThreadBlockSize : min(256, context.getMaxThreadBlockSize()));
+    activeKernel->execute(maxBonds, blockSize);
 }

@@ -85,6 +85,7 @@ public:
     void addInteraction(bool usesCutoff, bool usesPeriodic, bool usesExclusions, double cutoffDistance,
                         const std::vector<std::vector<int> >& exclusionList, const std::string& kernel,
                         int forceGroup, bool useNeighborList=true, bool supportsPairList=false);
+    void setEwaldForceTable(double alpha, double cutoff, double one4piEps0);
     /**
      * Add a per-atom parameter that the default interaction kernel may depend on.
      */
@@ -161,6 +162,31 @@ public:
      * Prepare to compute interactions.  This updates the neighbor list.
      */
     void prepareInteractions(int forceGroups);
+    void prepareInteractions(int forceGroups, bool checkCount);
+    bool getUseNeighborList() const {
+        return useNeighborList;
+    }
+    int getStepsUntilCountCheck() const {
+        if (!useNeighborList || numTiles == 0)
+            return 1000000;
+        if (forceRebuildNeighborList || !hasCheckedInitialCount)
+            return 0;
+        return (stepsSinceCountCheck < 25 ? 25 - stepsSinceCountCheck : 0);
+    }
+    void advanceStepsSinceCountCheck(int count) {
+        stepsSinceCountCheck += count;
+    }
+    void resetStepsSinceCountCheck() {
+        stepsSinceCountCheck = 0;
+    }
+    unsigned int getMaxTiles() const {
+        return maxTiles;
+    }
+    unsigned int getMaxSinglePairs() const {
+        return maxSinglePairs;
+    }
+    bool hasSafeAsyncHeadroom() const;
+    bool updateFromAsyncCounts(unsigned int tiles, unsigned int pairs);
     /**
      * Compute the nonbonded interactions.
      * 
@@ -242,6 +268,12 @@ public:
     CudaArray& getRebuildNeighborList() {
         return rebuildNeighborList;
     }
+    bool getForceRebuildNeighborList() const {
+        return forceRebuildNeighborList;
+    }
+    bool isBoxSizeValid() const;
+    void enqueueCountDownload(unsigned int* dst);
+    bool checkDownloadedCounts(const unsigned int* count0, const unsigned int* count1);
     /**
      * Get the index of the first tile this context is responsible for processing.
      */
@@ -317,10 +349,13 @@ private:
     CudaArray largeBlockBoundingBox;
     CudaArray oldPositions;
     CudaArray rebuildNeighborList;
+    CudaArray lastNLBox;
+    CudaArray maxDisp;
+    CudaArray numCompactBlocks;
     ComputeSort blockSorter;
     CUevent downloadCountEvent;
     unsigned int* pinnedCountBuffer;
-    std::vector<void*> forceArgs, findBlockBoundsArgs, computeSortKeysArgs, sortBoxDataArgs, findInteractingBlocksArgs;
+    std::vector<void*> forceArgs, checkDisplacementArgs, findBlockBoundsArgs, computeSortKeysArgs, sortBoxDataArgs, findInteractingBlocksArgs;
     std::vector<std::vector<int> > atomExclusions;
     std::vector<ComputeParameterInfo> parameters;
     std::vector<ComputeParameterInfo> arguments;
@@ -328,8 +363,12 @@ private:
     std::map<int, double> groupCutoff;
     std::map<int, std::string> groupKernelSource;
     double maxCutoff;
-    bool useCutoff, usePeriodic, anyExclusions, usePadding, useNeighborList, forceRebuildNeighborList, canUsePairList, useLargeBlocks, hasInitializedParams;
-    int startTileIndex, startBlockIndex, numBlocks, maxExclusions, numForceThreadBlocks, forceThreadBlockSize, numAtoms, groupFlags, numBlockSizes, paramStartIndex;
+    double ewaldTableAlpha, ewaldTableCutoff, ewaldTableOne4piEps0;
+    Vec3 lastPeriodicBoxVecX, lastPeriodicBoxVecY, lastPeriodicBoxVecZ;
+    bool useCutoff, usePeriodic, anyExclusions, usePadding, useNeighborList, forceRebuildNeighborList, canUsePairList, useLargeBlocks, useDeviceBox, useMortonTorus, useFastForce, hasEwaldTable, ewaldTableConflict, hasInitializedParams;
+    bool hasCheckedInitialCount, pendingCountCheck;
+    int startTileIndex, startBlockIndex, numBlocks, maxExclusions, numForceThreadBlocks, forceThreadBlockSize, numMultiprocessors, numAtoms, groupFlags, numBlockSizes, paramStartIndex, stepsSinceCountCheck, findWarpsPerBlock;
+    int forceTilesArgIdx, forceAtomsArgIdx, forcePairsArgIdx, findTilesArgIdx, findAtomsArgIdx, findPairsArgIdx;
     unsigned int maxTiles, maxSinglePairs, tilesAfterReorder;
     long long numTiles;
     std::string kernelSource;
@@ -344,6 +383,8 @@ public:
     bool hasForces;
     std::string source;
     CUfunction forceKernel, energyKernel, forceEnergyKernel;
+    int forceGridBlocks, energyGridBlocks, forceEnergyGridBlocks;
+    CUfunction checkDisplacementKernel;
     CUfunction findBlockBoundsKernel;
     CUfunction computeSortKeysKernel;
     CUfunction sortBoxDataKernel;

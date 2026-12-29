@@ -127,11 +127,14 @@ public:
      * 
      * @param groups        a set of bit flags for which force groups to include
      */
-    void computeInteractions(int groups);
+    void computeInteractions(int groups, bool includeEnergy=true);
+    bool hasInteractionsForGroups(int groups) const {
+        return hasInteractions && ((groups & allGroups) != 0);
+    }
 private:
     std::string createForceSource(int forceIndex, int numBonds, int numAtoms, int group, const std::string& computeForce);
     ComputeContext& context;
-    ComputeKernel kernel;
+    ComputeKernel kernel, energyKernel;
     std::vector<std::vector<std::vector<int> > > forceAtoms;
     std::vector<std::vector<int> > indexWidth;
     std::vector<std::string> forceSource;

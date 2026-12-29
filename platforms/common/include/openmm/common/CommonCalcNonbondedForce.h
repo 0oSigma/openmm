@@ -57,8 +57,10 @@ public:
      * @param deviceIsCpu  whether the device this calculation is running on is a CPU
      * @param useFixedPointChargeSpreading  whether PME charge spreading should be done in fixed point or floating point
      * @param useCpuPme    whether to perform the PME reciprocal space calculation on the CPU
+     * @param enableOffsetReuse    whether to allow parameter reuse on single-device GPU PME force-only calls
      */
-    void commonInitialize(const System& system, const NonbondedForce& force, bool usePmeQueue, bool deviceIsCpu, bool useFixedPointChargeSpreading, bool useCpuPme);
+    void commonInitialize(const System& system, const NonbondedForce& force, bool usePmeQueue, bool deviceIsCpu, bool useFixedPointChargeSpreading,
+            bool useCpuPme, bool enableOffsetReuse = false);
     /**
      * Execute the kernel to calculate the forces and/or energy.
      *
@@ -140,6 +142,12 @@ private:
     ComputeArray pmeDispersionBsplineModuliY;
     ComputeArray pmeDispersionBsplineModuliZ;
     ComputeArray pmeAtomGridIndex;
+    ComputeArray pmeBrickCounts;
+    ComputeArray pmeBrickOffsets;
+    ComputeArray pmeTempAtomSlot;
+    ComputeArray pmeTempAtomDR;
+    ComputeArray pmeBrickAtomIdxLoc;
+    ComputeArray pmeBrickAtomDR;
     ComputeArray pmeEnergyBuffer;
     ComputeArray chargeBuffer;
     ComputeSort sort;
@@ -154,9 +162,11 @@ private:
     ComputeKernel pmeGridIndexKernel, pmeDispersionGridIndexKernel;
     ComputeKernel pmeSpreadChargeKernel, pmeDispersionSpreadChargeKernel;
     ComputeKernel pmeFinishSpreadChargeKernel, pmeDispersionFinishSpreadChargeKernel;
-    ComputeKernel pmeConvolutionKernel, pmeDispersionConvolutionKernel;
+    ComputeKernel pmeConvolutionKernel, pmeConvolutionEnergyKernel, pmeDispersionConvolutionKernel;
     ComputeKernel pmeEvalEnergyKernel, pmeDispersionEvalEnergyKernel;
     ComputeKernel pmeInterpolateForceKernel, pmeDispersionInterpolateForceKernel;
+    ComputeKernel pmeBrickCountKernel, pmeBrickPrefixSumKernel, pmeBrickScatterKernel;
+    ComputeKernel pmeBrickSpreadChargeKernel, pmeBrickInterpolateForceKernel;
     std::map<std::string, std::string> pmeDefines;
     std::vector<std::pair<int, int> > exceptionAtoms;
     std::vector<std::string> paramNames;
@@ -166,9 +176,11 @@ private:
     double ewaldSelfEnergy, dispersionCoefficient, alpha, dispersionAlpha, totalCharge;
     int gridSizeX, gridSizeY, gridSizeZ;
     int dispersionGridSizeX, dispersionGridSizeY, dispersionGridSizeZ;
-    int stepsToSort;
-    bool usePmeQueue, deviceIsCpu, useFixedPointChargeSpreading, useCpuPme;
+    int stepsToSort, numPmeBricks;
+    bool usePmeQueue, deviceIsCpu, useFixedPointChargeSpreading, useFixedPoint32ChargeSpreading, useWarpPme, useBrickPme, useDeviceBoxPme, useCpuPme;
     bool hasCoulomb, hasLJ, doLJPME, usePosqCharges, recomputeParams, hasOffsets;
+    bool allowOffsetReuse;
+    unsigned long long paramsAtomOrderVersion = 0;
     NonbondedMethod nonbondedMethod;
     static const int PmeOrder = 5;
 };

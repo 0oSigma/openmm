@@ -1,4 +1,4 @@
-#define GROUP_SIZE 256
+#define GROUP_SIZE 128
 #define BUFFER_SIZE 256
 
 /**
@@ -36,99 +36,626 @@ private:
 };
 
 /**
- * Find a bounding box for the atoms in each block.
+ * Check whether any atom has moved far enough to require rebuilding the neighbor list.
  */
-extern "C" __global__ void findBlockBounds(int numAtoms, real4 periodicBoxSize, real4 invPeriodicBoxSize, real4 periodicBoxVecX, real4 periodicBoxVecY, real4 periodicBoxVecZ,
-        const real4* __restrict__ posq, real4* __restrict__ blockCenter, real4* __restrict__ blockBoundingBox, int* __restrict__ rebuildNeighborList,
-        real2* __restrict__ blockSizeRange) {
-    int index = blockIdx.x*blockDim.x+threadIdx.x;
-    int base = index*TILE_SIZE;
-    real minSize = 1e38, maxSize = 0;
-    while (base < numAtoms) {
-        real4 pos = posq[base];
-#ifdef USE_PERIODIC
-        APPLY_PERIODIC_TO_POS(pos)
+extern "C" __global__ void checkDisplacement(const real4* __restrict__ posq, const real4* __restrict__ oldPositions,
+        unsigned int* __restrict__ interactionCount, int* __restrict__ rebuildNeighborList, bool forceRebuild
+#ifdef USE_DEVICE_BOX
+        , const real4* __restrict__ deviceBox, const real4* __restrict__ lastNLBox
 #endif
-        real4 minPos = pos;
-        real4 maxPos = pos;
-        int last = min(base+TILE_SIZE, numAtoms);
-        for (int i = base+1; i < last; i++) {
-            pos = posq[i];
-#ifdef USE_PERIODIC
-            real4 center = 0.5f*(maxPos+minPos);
-            APPLY_PERIODIC_TO_POS_WITH_CENTER(pos, center)
+#ifdef USE_TOP2_DISP
+        , unsigned long long* __restrict__ maxDisp
 #endif
-            minPos = make_real4(min(minPos.x,pos.x), min(minPos.y,pos.y), min(minPos.z,pos.z), 0);
-            maxPos = make_real4(max(maxPos.x,pos.x), max(maxPos.y,pos.y), max(maxPos.z,pos.z), 0);
+        ) {
+    if (forceRebuild) {
+        if (blockIdx.x == 0 && threadIdx.x == 0) {
+            rebuildNeighborList[0] = 1;
+            interactionCount[0] = 0;
+            interactionCount[1] = 0;
         }
-        real4 blockSize = 0.5f*(maxPos-minPos);
-        real4 center = 0.5f*(maxPos+minPos);
-        center.w = 0;
-        for (int i = base; i < last; i++) {
-            pos = posq[i];
-            real4 delta = posq[i]-center;
-#ifdef USE_PERIODIC
-            APPLY_PERIODIC_TO_DELTA(delta)
-#endif
-            center.w = max(center.w, delta.x*delta.x+delta.y*delta.y+delta.z*delta.z);
-        }
-        center.w = sqrt(center.w);
-        blockBoundingBox[index] = blockSize;
-        blockCenter[index] = center;
-        real totalSize = blockSize.x+blockSize.y+blockSize.z;
-        minSize = min(minSize, totalSize);
-        maxSize = max(maxSize, totalSize);
-        index += blockDim.x*gridDim.x;
-        base = index*TILE_SIZE;
+        return;
     }
-    
-    // Record the range of sizes seen by threads in this block.
-
-    __shared__ real minBuffer[64], maxBuffer[64];
-    minBuffer[threadIdx.x] = minSize;
-    maxBuffer[threadIdx.x] = maxSize;
+#if defined(USE_DEVICE_BOX) && defined(USE_PERIODIC)
+    float boxSx = 1.0f, boxSy = 1.0f, boxSz = 1.0f;
+    {
+        real4 curBox = deviceBox[0];
+        real4 prevBox = lastNLBox[0];
+        if (curBox.x != prevBox.x || curBox.y != prevBox.y || curBox.z != prevBox.z) {
+#ifdef USE_TOP2_DISP
+            if (prevBox.x <= 0.0f || prevBox.y <= 0.0f || prevBox.z <= 0.0f) {
+                if (blockIdx.x == 0 && threadIdx.x == 0) {
+                    rebuildNeighborList[0] = 1;
+                    interactionCount[0] = 0;
+                    interactionCount[1] = 0;
+                }
+                return;
+            }
+            boxSx = (float)(curBox.x / prevBox.x);
+            boxSy = (float)(curBox.y / prevBox.y);
+            boxSz = (float)(curBox.z / prevBox.z);
+            float sMin = fminf(boxSx, fminf(boxSy, boxSz));
+            float sMax = fmaxf(boxSx, fmaxf(boxSy, boxSz));
+            if (sMin < 0.90f || sMax > 1.10f || sMin * (float)PADDED_CUTOFF <= (float)(PADDED_CUTOFF - PADDING) + 0.001f) {
+                if (blockIdx.x == 0 && threadIdx.x == 0) {
+                    rebuildNeighborList[0] = 1;
+                    interactionCount[0] = 0;
+                    interactionCount[1] = 0;
+                }
+                return;
+            }
+#else
+            if (blockIdx.x == 0 && threadIdx.x == 0) {
+                rebuildNeighborList[0] = 1;
+                interactionCount[0] = 0;
+                interactionCount[1] = 0;
+            }
+            return;
+#endif
+        }
+    }
+#endif
+#ifdef USE_TOP2_DISP
+    float t1 = 0.0f, t2 = 0.0f;
+    for (int i = blockIdx.x*blockDim.x+threadIdx.x; i < NUM_ATOMS; i += blockDim.x*gridDim.x) {
+        real4 oldP = oldPositions[i];
+        real4 curP = posq[i];
+#if defined(USE_DEVICE_BOX) && defined(USE_PERIODIC)
+        float dx = (float)curP.x - boxSx * (float)oldP.x;
+        float dy = (float)curP.y - boxSy * (float)oldP.y;
+        float dz = (float)curP.z - boxSz * (float)oldP.z;
+#else
+        float dx = (float)(oldP.x - curP.x);
+        float dy = (float)(oldP.y - curP.y);
+        float dz = (float)(oldP.z - curP.z);
+#endif
+        float d2 = dx*dx + dy*dy + dz*dz;
+        if (!(d2 < 1e37f))
+            d2 = 1e37f;
+        if (d2 > t1) {
+            t2 = t1;
+            t1 = d2;
+        }
+        else if (d2 > t2) {
+            t2 = d2;
+        }
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        float o1 = __shfl_xor_sync(0xffffffff, t1, off);
+        float o2 = __shfl_xor_sync(0xffffffff, t2, off);
+        if (o1 > t1) {
+            t2 = fmaxf(t1, o2);
+            t1 = o1;
+        }
+        else {
+            t2 = fmaxf(t2, o1);
+        }
+    }
+    __shared__ float sTop1[8];
+    __shared__ float sTop2[8];
+    const int warpId = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    if (lane == 0) {
+        sTop1[warpId] = t1;
+        sTop2[warpId] = t2;
+    }
     __syncthreads();
-    for (int step = 1; step < 64; step *= 2) {
-        if (threadIdx.x+step < 64 && threadIdx.x%(2*step) == 0) {
-            minBuffer[threadIdx.x] = min(minBuffer[threadIdx.x], minBuffer[threadIdx.x+step]);
-            maxBuffer[threadIdx.x] = max(maxBuffer[threadIdx.x], maxBuffer[threadIdx.x+step]);
+    if (threadIdx.x == 0) {
+        int numWarps = blockDim.x >> 5;
+        float b1 = sTop1[0];
+        float b2 = sTop2[0];
+        for (int w = 1; w < numWarps; w++) {
+            float w1 = sTop1[w];
+            float w2 = sTop2[w];
+            if (w1 > b1) {
+                b2 = fmaxf(b1, w2);
+                b1 = w1;
+            }
+            else if (w1 > b2) {
+                b2 = w1;
+            }
         }
-        __syncthreads();
+        if (b1 > 0.0f) {
+            unsigned int u1 = __float_as_uint(b1);
+            unsigned int u2 = __float_as_uint(b2);
+            unsigned long long oldVal = maxDisp[0];
+            while (true) {
+                unsigned int g1 = (unsigned int)(oldVal >> 32);
+                unsigned int g2 = (unsigned int)(oldVal & 0xffffffffu);
+                if (u1 <= g2)
+                    break;
+                unsigned int n1, n2;
+                if (u1 > g1) {
+                    n1 = u1;
+                    n2 = (g1 > u2 ? g1 : u2);
+                }
+                else {
+                    n1 = g1;
+                    n2 = u1;
+                }
+                unsigned long long newVal = ((unsigned long long)n1 << 32) | (unsigned long long)n2;
+                unsigned long long prev = atomicCAS(&maxDisp[0], oldVal, newVal);
+                if (prev == oldVal)
+                    break;
+                oldVal = prev;
+            }
+        }
     }
-    if (threadIdx.x == 0)
-        blockSizeRange[blockIdx.x] = make_real2(minBuffer[0], maxBuffer[0]);
-    if (blockIdx.x == 0 && threadIdx.x == 0)
-        rebuildNeighborList[0] = 0;
+#else
+    const real maxDist2 = (real)(0.25 * PADDING * PADDING);
+    bool rebuild = false;
+    for (int i = blockIdx.x*blockDim.x+threadIdx.x; i < NUM_ATOMS; i += blockDim.x*gridDim.x) {
+        real4 delta = oldPositions[i]-posq[i];
+        if (delta.x*delta.x + delta.y*delta.y + delta.z*delta.z > maxDist2) {
+            rebuild = true;
+            break;
+        }
+    }
+    if (__any_sync(0xffffffff, rebuild)) {
+        if ((threadIdx.x & 31) == 0) {
+            rebuildNeighborList[0] = 1;
+            interactionCount[0] = 0;
+            interactionCount[1] = 0;
+        }
+    }
+#endif
 }
 
-extern "C" __global__ void computeSortKeys(const real4* __restrict__ blockBoundingBox, unsigned int* __restrict__ sortedBlocks, real2* __restrict__ blockSizeRange, int numSizes) {
-    // Find the total range of sizes recorded by all blocks.
-
-    __shared__ real2 sizeRange;
-    if (threadIdx.x == 0) {
-        sizeRange = blockSizeRange[0];
-        for (int i = 1; i < numSizes; i++) {
-            real2 size = blockSizeRange[i];
-            sizeRange.x = min(sizeRange.x, size.x);
-            sizeRange.y = max(sizeRange.y, size.y);
+/**
+ * Find a bounding box for the atoms in each block.
+ */
+extern "C" __global__ void findBlockBounds(int numAtoms,
+#ifdef USE_DEVICE_BOX
+        const real4* __restrict__ deviceBox, const real4* __restrict__ lastNLBox,
+#else
+        real4 periodicBoxSize, real4 invPeriodicBoxSize, real4 periodicBoxVecX, real4 periodicBoxVecY, real4 periodicBoxVecZ,
+#endif
+        const real4* __restrict__ posq, real4* __restrict__ blockCenter, real4* __restrict__ blockBoundingBox, int* __restrict__ rebuildNeighborList,
+        real2* __restrict__ blockSizeRange
+#ifdef USE_TOP2_DISP
+        , unsigned int* __restrict__ interactionCount, const unsigned long long* __restrict__ maxDisp
+#endif
+        ) {
+#ifdef USE_TOP2_DISP
+    if (rebuildNeighborList[0] == 0) {
+        unsigned long long packed = maxDisp[0];
+        float d1 = __uint_as_float((unsigned int)(packed >> 32));
+        float d2 = __uint_as_float((unsigned int)(packed & 0xffffffffu));
+        float effPad = (float)(0.9999f * PADDING);
+#if defined(USE_DEVICE_BOX) && defined(USE_PERIODIC)
+        real4 curBox = deviceBox[0];
+        real4 prevBox = lastNLBox[0];
+        if (curBox.x != prevBox.x || curBox.y != prevBox.y || curBox.z != prevBox.z) {
+            float sMin = fminf((float)(curBox.x / prevBox.x), fminf((float)(curBox.y / prevBox.y), (float)(curBox.z / prevBox.z)));
+            effPad = 0.9995f * (sMin * (float)PADDED_CUTOFF - (float)(PADDED_CUTOFF - PADDING));
         }
-        sizeRange.x = LOG(sizeRange.x);
-        sizeRange.y = LOG(sizeRange.y);
+#endif
+        if (sqrtf(d1) + sqrtf(d2) <= effPad)
+            return;
+        if (blockIdx.x == 0 && threadIdx.x == 0) {
+            rebuildNeighborList[0] = 1;
+            interactionCount[0] = 0;
+            interactionCount[1] = 0;
+        }
+    }
+#else
+    if (rebuildNeighborList[0] == 0)
+        return;
+#endif
+#ifdef USE_DEVICE_BOX
+    real4 periodicBoxSize = deviceBox[0];
+    real4 invPeriodicBoxSize = deviceBox[1];
+    real4 periodicBoxVecX = deviceBox[2];
+    real4 periodicBoxVecY = deviceBox[3];
+    real4 periodicBoxVecZ = deviceBox[4];
+#endif
+    const int lane = threadIdx.x & 31;
+    const int warpInBlock = threadIdx.x >> 5;
+    const int warpId = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const int totalWarps = (blockDim.x * gridDim.x) >> 5;
+    real minSize = (real)1e38f, maxSize = (real)0;
+    for (int index = warpId; index < NUM_BLOCKS; index += totalWarps) {
+        int base = index * TILE_SIZE;
+        int atomIdx = min(base + lane, numAtoms - 1);
+        real4 pos = posq[atomIdx];
+#ifdef USE_PERIODIC
+        if (lane == 0) {
+            APPLY_PERIODIC_TO_POS(pos)
+        }
+        real4 refPos;
+        refPos.x = __shfl_sync(0xffffffff, pos.x, 0);
+        refPos.y = __shfl_sync(0xffffffff, pos.y, 0);
+        refPos.z = __shfl_sync(0xffffffff, pos.z, 0);
+        refPos.w = 0;
+        if (lane > 0) {
+            APPLY_PERIODIC_TO_POS_WITH_CENTER(pos, refPos)
+        }
+#endif
+        real minX = pos.x, maxX = pos.x;
+        real minY = pos.y, maxY = pos.y;
+        real minZ = pos.z, maxZ = pos.z;
+        #pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            minX = min(minX, __shfl_xor_sync(0xffffffff, minX, offset));
+            maxX = max(maxX, __shfl_xor_sync(0xffffffff, maxX, offset));
+            minY = min(minY, __shfl_xor_sync(0xffffffff, minY, offset));
+            maxY = max(maxY, __shfl_xor_sync(0xffffffff, maxY, offset));
+            minZ = min(minZ, __shfl_xor_sync(0xffffffff, minZ, offset));
+            maxZ = max(maxZ, __shfl_xor_sync(0xffffffff, maxZ, offset));
+        }
+        real4 blockSize = make_real4((real)0.5f*(maxX - minX), (real)0.5f*(maxY - minY), (real)0.5f*(maxZ - minZ), 0);
+        real4 center = make_real4((real)0.5f*(maxX + minX), (real)0.5f*(maxY + minY), (real)0.5f*(maxZ + minZ), 0);
+        real4 delta = pos - center;
+#ifdef USE_PERIODIC
+        APPLY_PERIODIC_TO_DELTA(delta)
+#endif
+        real r2 = delta.x*delta.x + delta.y*delta.y + delta.z*delta.z;
+        #pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            r2 = max(r2, __shfl_xor_sync(0xffffffff, r2, offset));
+        }
+        if (lane == 0) {
+            center.w = sqrt(r2);
+            blockBoundingBox[index] = blockSize;
+            blockCenter[index] = center;
+            real totalSize = max((real)1e-10f, blockSize.x + blockSize.y + blockSize.z);
+            minSize = min(minSize, totalSize);
+            maxSize = max(maxSize, totalSize);
+        }
+    }
+    __shared__ real minBuffer[8], maxBuffer[8];
+    if (lane == 0) {
+        minBuffer[warpInBlock] = minSize;
+        maxBuffer[warpInBlock] = maxSize;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        real bMin = minBuffer[0], bMax = maxBuffer[0];
+        #pragma unroll
+        for (int w = 1; w < 8; w++) {
+            bMin = min(bMin, minBuffer[w]);
+            bMax = max(bMax, maxBuffer[w]);
+        }
+        blockSizeRange[blockIdx.x] = make_real2(bMin, bMax);
+    }
+}
+
+/**
+ * Compute size-bin keys and stably sort all blocks into 20 size bins in a single thread block.
+ */
+extern "C" __global__ void sortBlocksBySize(const real4* __restrict__ blockBoundingBox, unsigned int* __restrict__ sortedBlocks,
+        const real2* __restrict__ blockSizeRange, int numSizes, const int* __restrict__ rebuildNeighborList
+#ifdef USE_MORTON_TORUS
+        , const real4* __restrict__ blockCenter,
+#ifdef USE_DEVICE_BOX
+        const real4* __restrict__ deviceBox,
+#else
+        real4 invPeriodicBoxSize,
+#endif
+        int* __restrict__ numCompactBlocks
+#endif
+        ) {
+    if (rebuildNeighborList[0] == 0)
+        return;
+
+#ifdef USE_MORTON_TORUS
+#ifdef USE_DEVICE_BOX
+    real4 invPeriodicBoxSize = deviceBox[1];
+#endif
+    __shared__ real2 sizeRange;
+    __shared__ real sMinW[16];
+    __shared__ real sMaxW[16];
+    __shared__ unsigned short warpBinCount[16][528];
+    __shared__ unsigned short warpBinOffset[16][528];
+    __shared__ unsigned int sBinBase[528];
+    __shared__ unsigned int sWarpTotal[17];
+#if NUM_BLOCKS <= 4096
+    __shared__ unsigned short cachedBin[NUM_BLOCKS];
+#endif
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warpId = tid >> 5;
+    {
+        real minS = (real)1e38f;
+        real maxS = (real)0.0f;
+        for (int i = tid; i < numSizes; i += 512) {
+            real2 s = blockSizeRange[i];
+            minS = min(minS, s.x);
+            maxS = max(maxS, s.y);
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            minS = min(minS, __shfl_xor_sync(0xffffffff, minS, off));
+            maxS = max(maxS, __shfl_xor_sync(0xffffffff, maxS, off));
+        }
+        if (lane == 0) {
+            sMinW[warpId] = minS;
+            sMaxW[warpId] = maxS;
+        }
+    }
+    unsigned short* flatBinCount = &warpBinCount[0][0];
+    for (int idx = tid; idx < 8448; idx += 512)
+        flatBinCount[idx] = 0;
+    __syncthreads();
+    if (warpId == 0) {
+        real rMin = (lane < 16 ? sMinW[lane] : (real)1e38f);
+        real rMax = (lane < 16 ? sMaxW[lane] : (real)0.0f);
+        #pragma unroll
+        for (int off = 8; off > 0; off >>= 1) {
+            rMin = min(rMin, __shfl_xor_sync(0xffffffff, rMin, off));
+            rMax = max(rMax, __shfl_xor_sync(0xffffffff, rMax, off));
+        }
+        if (lane == 0) {
+            sizeRange.x = LOG(max((real)1e-10f, rMin));
+            sizeRange.y = LOG(max((real)1e-10f, rMax));
+        }
     }
     __syncthreads();
 
-    // Sort keys store the bin in the high order part and the block in the low
-    // order part.
+    const real compactLimit = (real)(0.95f * (PADDED_CUTOFF - PADDING));
+    real rangeDiff = sizeRange.y - sizeRange.x;
+    real scale16 = (rangeDiff > 0 ? (real)16.0f / rangeDiff : (real)0.0f);
+    const int wStart = (int)((warpId * (long long)NUM_BLOCKS) / 16);
+    const int wEnd = (int)(((warpId + 1) * (long long)NUM_BLOCKS) / 16);
 
-    int numSizeBins = 20;
-    real scale = numSizeBins/(sizeRange.y-sizeRange.x);
-    for (unsigned int i = threadIdx.x+blockIdx.x*blockDim.x; i < NUM_BLOCKS; i += blockDim.x*gridDim.x) {
-        real4 box = blockBoundingBox[i];
-        real size = LOG(box.x+box.y+box.z);
-        int bin = (size-sizeRange.x)*scale;
-        bin = max(0, min(bin, numSizeBins-1));
-        sortedBlocks[i] = (((unsigned int) bin)<<BIN_SHIFT) + i;
+    for (int base = wStart; base < wEnd; base += 32) {
+        int i = base + lane;
+        bool active = (i < wEnd);
+        unsigned int activeMask = __ballot_sync(0xffffffff, active);
+        if (active) {
+            real4 box = blockBoundingBox[i];
+            int bin;
+            if (box.x <= compactLimit && box.y <= compactLimit && box.z <= compactLimit) {
+                real4 pos = blockCenter[i];
+                real fx = pos.x * invPeriodicBoxSize.x; fx -= floorf(fx); if (fx >= 1.0f) fx = 0.0f;
+                real fy = pos.y * invPeriodicBoxSize.y; fy -= floorf(fy); if (fy >= 1.0f) fy = 0.0f;
+                real fz = pos.z * invPeriodicBoxSize.z; fz -= floorf(fz); if (fz >= 1.0f) fz = 0.0f;
+                unsigned int cx = (unsigned int)min(7, max(0, (int)(fx * 8.0f)));
+                unsigned int cy = (unsigned int)min(7, max(0, (int)(fy * 8.0f)));
+                unsigned int cz = (unsigned int)min(7, max(0, (int)(fz * 8.0f)));
+                bin = (int)((cx << 6) | (cy << 3) | cz);
+            }
+            else {
+                real size = LOG(max((real)1e-10f, box.x + box.y + box.z));
+                int sbin = (int)((size - sizeRange.x) * scale16);
+                sbin = max(0, min(sbin, 15));
+                bin = 512 + sbin;
+            }
+#if NUM_BLOCKS <= 4096
+            cachedBin[i] = (unsigned short)bin;
+#endif
+            unsigned int peers = __match_any_sync(activeMask, bin);
+            if (lane == __ffs(peers) - 1)
+                warpBinCount[warpId][bin] += (unsigned short)__popc(peers);
+        }
     }
+    __syncthreads();
+
+    {
+        unsigned int s = 0u;
+        #pragma unroll
+        for (int w = 0; w < 16; w++)
+            s += (unsigned int)warpBinCount[w][tid];
+        unsigned int val = s;
+        #pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            unsigned int n = __shfl_up_sync(0xffffffff, val, off);
+            if (lane >= off)
+                val += n;
+        }
+        if (lane == 31)
+            sWarpTotal[warpId] = val;
+        sBinBase[tid] = val - s;
+    }
+    if (tid < 32) {
+        unsigned int s = 0u;
+        if (tid < 16) {
+            #pragma unroll
+            for (int w = 0; w < 16; w++)
+                s += (unsigned int)warpBinCount[w][512 + tid];
+        }
+        unsigned int val = s;
+        #pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            unsigned int n = __shfl_up_sync(0xffffffff, val, off);
+            if (lane >= off)
+                val += n;
+        }
+        if (tid == 15)
+            sWarpTotal[16] = val;
+        if (tid < 16)
+            sBinBase[512 + tid] = val - s;
+    }
+    __syncthreads();
+
+    if (warpId == 0) {
+        unsigned int wt = (lane < 17 ? sWarpTotal[lane] : 0u);
+        unsigned int val = wt;
+        #pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            unsigned int n = __shfl_up_sync(0xffffffff, val, off);
+            if (lane >= off)
+                val += n;
+        }
+        if (lane < 17)
+            sWarpTotal[lane] = val - wt;
+    }
+    __syncthreads();
+
+    {
+        unsigned int off = sBinBase[tid] + sWarpTotal[warpId];
+        numCompactBlocks[tid] = (int)off;
+        #pragma unroll
+        for (int w = 0; w < 16; w++) {
+            warpBinOffset[w][tid] = (unsigned short)off;
+            off += (unsigned int)warpBinCount[w][tid];
+        }
+    }
+    if (tid < 16) {
+        unsigned int off = sBinBase[512 + tid] + sWarpTotal[16];
+        if (tid == 0)
+            numCompactBlocks[512] = (int)off;
+        #pragma unroll
+        for (int w = 0; w < 16; w++) {
+            warpBinOffset[w][512 + tid] = (unsigned short)off;
+            off += (unsigned int)warpBinCount[w][512 + tid];
+        }
+    }
+    __syncthreads();
+
+    for (int base = wStart; base < wEnd; base += 32) {
+        int i = base + lane;
+        bool active = (i < wEnd);
+        unsigned int activeMask = __ballot_sync(0xffffffff, active);
+        if (active) {
+            int bin;
+#if NUM_BLOCKS <= 4096
+            bin = (int)cachedBin[i];
+#else
+            real4 box = blockBoundingBox[i];
+            if (box.x <= compactLimit && box.y <= compactLimit && box.z <= compactLimit) {
+                real4 pos = blockCenter[i];
+                real fx = pos.x * invPeriodicBoxSize.x; fx -= floorf(fx); if (fx >= 1.0f) fx = 0.0f;
+                real fy = pos.y * invPeriodicBoxSize.y; fy -= floorf(fy); if (fy >= 1.0f) fy = 0.0f;
+                real fz = pos.z * invPeriodicBoxSize.z; fz -= floorf(fz); if (fz >= 1.0f) fz = 0.0f;
+                unsigned int cx = (unsigned int)min(7, max(0, (int)(fx * 8.0f)));
+                unsigned int cy = (unsigned int)min(7, max(0, (int)(fy * 8.0f)));
+                unsigned int cz = (unsigned int)min(7, max(0, (int)(fz * 8.0f)));
+                bin = (int)((cx << 6) | (cy << 3) | cz);
+            }
+            else {
+                real size = LOG(max((real)1e-10f, box.x + box.y + box.z));
+                int sbin = (int)((size - sizeRange.x) * scale16);
+                sbin = max(0, min(sbin, 15));
+                bin = 512 + sbin;
+            }
+#endif
+            unsigned int peers = __match_any_sync(activeMask, bin);
+            int leader = __ffs(peers) - 1;
+            int rank = __popc(peers & ((1u << lane) - 1));
+            unsigned int basePos = 0u;
+            if (lane == leader) {
+                basePos = (unsigned int)warpBinOffset[warpId][bin];
+                warpBinOffset[warpId][bin] = (unsigned short)(basePos + __popc(peers));
+            }
+            basePos = __shfl_sync(peers, basePos, leader);
+            sortedBlocks[basePos + rank] = (((unsigned int)bin) << BIN_SHIFT) | (unsigned int)i;
+        }
+    }
+#else
+    __shared__ real2 sizeRange;
+    __shared__ real sMinW[16];
+    __shared__ real sMaxW[16];
+    __shared__ unsigned int warpBinCount[16][20];
+    __shared__ unsigned int warpBinOffset[16][20];
+    const int tid = threadIdx.x;
+    const int warpId = tid >> 5;
+    const int lane = tid & 31;
+    {
+        real minS = (real)1e38f;
+        real maxS = (real)0.0f;
+        for (int i = tid; i < numSizes; i += 512) {
+            real2 s = blockSizeRange[i];
+            minS = min(minS, s.x);
+            maxS = max(maxS, s.y);
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            minS = min(minS, __shfl_xor_sync(0xffffffff, minS, off));
+            maxS = max(maxS, __shfl_xor_sync(0xffffffff, maxS, off));
+        }
+        if (lane == 0) {
+            sMinW[warpId] = minS;
+            sMaxW[warpId] = maxS;
+        }
+    }
+    if (tid < 320)
+        (&warpBinCount[0][0])[tid] = 0u;
+    __syncthreads();
+    if (warpId == 0) {
+        real rMin = (lane < 16 ? sMinW[lane] : (real)1e38f);
+        real rMax = (lane < 16 ? sMaxW[lane] : (real)0.0f);
+        #pragma unroll
+        for (int off = 8; off > 0; off >>= 1) {
+            rMin = min(rMin, __shfl_xor_sync(0xffffffff, rMin, off));
+            rMax = max(rMax, __shfl_xor_sync(0xffffffff, rMax, off));
+        }
+        if (lane == 0) {
+            sizeRange.x = LOG(max((real)1e-10f, rMin));
+            sizeRange.y = LOG(max((real)1e-10f, rMax));
+        }
+    }
+    __syncthreads();
+
+    const int numSizeBins = 20;
+    real rangeDiff = sizeRange.y - sizeRange.x;
+    real scale = (rangeDiff > 0 ? numSizeBins/rangeDiff : 0);
+    const int wStart = (int)((warpId * (long long)NUM_BLOCKS) / 16);
+    const int wEnd = (int)(((warpId + 1) * (long long)NUM_BLOCKS) / 16);
+
+    for (int base = wStart; base < wEnd; base += 32) {
+        int i = base + lane;
+        bool active = (i < wEnd);
+        unsigned int activeMask = __ballot_sync(0xffffffff, active);
+        if (active) {
+            real4 box = blockBoundingBox[i];
+            real size = LOG(max((real)1e-10f, box.x+box.y+box.z));
+            int bin = (int)((size-sizeRange.x)*scale);
+            bin = max(0, min(bin, numSizeBins-1));
+            unsigned int peers = __match_any_sync(activeMask, bin);
+            if (lane == __ffs(peers) - 1)
+                warpBinCount[warpId][bin] += __popc(peers);
+        }
+    }
+    __syncthreads();
+
+    if (tid < 32) {
+        unsigned int s = 0u;
+        if (tid < 20) {
+            #pragma unroll
+            for (int w = 0; w < 16; w++)
+                s += warpBinCount[w][tid];
+        }
+        unsigned int val = s;
+        #pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            unsigned int n = __shfl_up_sync(0xffffffff, val, off);
+            if (lane >= off)
+                val += n;
+        }
+        if (tid < 20) {
+            unsigned int off = val - s;
+            #pragma unroll
+            for (int w = 0; w < 16; w++) {
+                warpBinOffset[w][tid] = off;
+                off += warpBinCount[w][tid];
+            }
+        }
+    }
+    __syncthreads();
+
+    for (int base = wStart; base < wEnd; base += 32) {
+        int i = base + lane;
+        bool active = (i < wEnd);
+        unsigned int activeMask = __ballot_sync(0xffffffff, active);
+        if (active) {
+            real4 box = blockBoundingBox[i];
+            real size = LOG(max((real)1e-10f, box.x+box.y+box.z));
+            int bin = (int)((size-sizeRange.x)*scale);
+            bin = max(0, min(bin, numSizeBins-1));
+            unsigned int peers = __match_any_sync(activeMask, bin);
+            int leader = __ffs(peers) - 1;
+            int rank = __popc(peers & ((1u << lane) - 1));
+            unsigned int basePos = 0;
+            if (lane == leader) {
+                basePos = warpBinOffset[warpId][bin];
+                warpBinOffset[warpId][bin] = basePos + __popc(peers);
+            }
+            basePos = __shfl_sync(peers, basePos, leader);
+            sortedBlocks[basePos + rank] = (((unsigned int) bin)<<BIN_SHIFT) + (unsigned int)i;
+        }
+    }
+#endif
 }
 
 /**
@@ -136,52 +663,112 @@ extern "C" __global__ void computeSortKeys(const real4* __restrict__ blockBoundi
  */
 extern "C" __global__ void sortBoxData(const unsigned int* __restrict__ sortedBlocks, const real4* __restrict__ blockCenter,
         const real4* __restrict__ blockBoundingBox, real4* __restrict__ sortedBlockCenter, half3* __restrict__ sortedBlockBoundingBox,
-#ifdef USE_LARGE_BLOCKS
-        real4* __restrict__ largeBlockCenter, half3* __restrict__ largeBlockBoundingBox, real4 periodicBoxSize,
-        real4 invPeriodicBoxSize, real4 periodicBoxVecX, real4 periodicBoxVecY, real4 periodicBoxVecZ,
+#if defined(USE_LARGE_BLOCKS) || defined(USE_MORTON_TORUS)
+        real4* __restrict__ largeBlockCenter, half3* __restrict__ largeBlockBoundingBox,
+#ifdef USE_DEVICE_BOX
+        const real4* __restrict__ deviceBox,
+#else
+        real4 periodicBoxSize, real4 invPeriodicBoxSize, real4 periodicBoxVecX, real4 periodicBoxVecY, real4 periodicBoxVecZ,
+#endif
 #endif
         const real4* __restrict__ posq, const real4* __restrict__ oldPositions,
-        unsigned int* __restrict__ interactionCount, int* __restrict__ rebuildNeighborList, bool forceRebuild) {
+        unsigned int* __restrict__ interactionCount, int* __restrict__ rebuildNeighborList, bool forceRebuild
+#ifdef USE_MORTON_TORUS
+        , const int* __restrict__ cellOffsets
+#endif
+        ) {
+    if (rebuildNeighborList[0] == 0)
+        return;
+#if (defined(USE_LARGE_BLOCKS) || defined(USE_MORTON_TORUS)) && defined(USE_DEVICE_BOX)
+    real4 periodicBoxSize = deviceBox[0];
+    real4 invPeriodicBoxSize = deviceBox[1];
+    real4 periodicBoxVecX = deviceBox[2];
+    real4 periodicBoxVecY = deviceBox[3];
+    real4 periodicBoxVecZ = deviceBox[4];
+#endif
+#ifdef USE_MORTON_TORUS
     for (int i = threadIdx.x+blockIdx.x*blockDim.x; i < NUM_BLOCKS; i += blockDim.x*gridDim.x) {
         unsigned int index = sortedBlocks[i] & BLOCK_INDEX_MASK;
         sortedBlockCenter[i] = blockCenter[index];
         sortedBlockBoundingBox[i] = half3(trimTo3(blockBoundingBox[index]));
-
-#ifdef USE_LARGE_BLOCKS
-        // Compute the sizes of large blocks (composed of 32 regular blocks) starting from each block.
-    
-        real4 minPos = blockCenter[index]-blockBoundingBox[index];
-        real4 maxPos = blockCenter[index]+blockBoundingBox[index];
-        int last = min(i+32, NUM_BLOCKS);
-        for (int j = i+1; j < last; j++) {
-            unsigned int index2 = sortedBlocks[j] & BLOCK_INDEX_MASK;
-            real4 blockPos = blockCenter[index2];
-            real4 width = blockBoundingBox[index2];
+    }
+    for (int c = threadIdx.x+blockIdx.x*blockDim.x; c < 512; c += blockDim.x*gridDim.x) {
+        int cStart = cellOffsets[c];
+        int cEnd = cellOffsets[c + 1];
+        if (cStart < cEnd) {
+            unsigned int idx0 = sortedBlocks[cStart] & BLOCK_INDEX_MASK;
+            real4 refPos = blockCenter[idx0];
+            real4 width0 = blockBoundingBox[idx0];
+            real4 minPos = refPos - width0;
+            real4 maxPos = refPos + width0;
+            for (int j = cStart + 1; j < cEnd; j++) {
+                unsigned int idx = sortedBlocks[j] & BLOCK_INDEX_MASK;
+                real4 blockPos = blockCenter[idx];
+                real4 width = blockBoundingBox[idx];
 #ifdef USE_PERIODIC
-            real4 center = 0.5f*(maxPos+minPos);
-            APPLY_PERIODIC_TO_POS_WITH_CENTER(blockPos, center)
+                APPLY_PERIODIC_TO_POS_WITH_CENTER(blockPos, refPos)
 #endif
-            minPos = make_real4(min(minPos.x, blockPos.x-width.x), min(minPos.y, blockPos.y-width.y), min(minPos.z, blockPos.z-width.z), 0);
-            maxPos = make_real4(max(maxPos.x, blockPos.x+width.x), max(maxPos.y, blockPos.y+width.y), max(maxPos.z, blockPos.z+width.z), 0);
+                minPos = make_real4(min(minPos.x, blockPos.x-width.x), min(minPos.y, blockPos.y-width.y), min(minPos.z, blockPos.z-width.z), 0);
+                maxPos = make_real4(max(maxPos.x, blockPos.x+width.x), max(maxPos.y, blockPos.y+width.y), max(maxPos.z, blockPos.z+width.z), 0);
+            }
+            largeBlockCenter[c] = 0.5f*(maxPos+minPos);
+            largeBlockBoundingBox[c] = half3(trimTo3(0.5f*(maxPos-minPos)));
         }
-        largeBlockCenter[i] = 0.5f*(maxPos+minPos);
-        largeBlockBoundingBox[i] = half3(trimTo3(0.5f*(maxPos-minPos)));
+        else {
+            largeBlockCenter[c] = make_real4(0, 0, 0, 0);
+            largeBlockBoundingBox[c] = half3(make_real3(0, 0, 0));
+        }
+    }
+#elif defined(USE_LARGE_BLOCKS)
+    __shared__ real4 sCenter[288];
+    __shared__ real4 sBox[288];
+    const int tid = threadIdx.x;
+    for (int blockBase = blockIdx.x * 256; blockBase < NUM_BLOCKS; blockBase += gridDim.x * 256) {
+        int i = blockBase + tid;
+        if (i < NUM_BLOCKS) {
+            unsigned int index = sortedBlocks[i] & BLOCK_INDEX_MASK;
+            real4 c = blockCenter[index];
+            real4 b = blockBoundingBox[index];
+            sortedBlockCenter[i] = c;
+            sortedBlockBoundingBox[i] = half3(trimTo3(b));
+            sCenter[tid] = c;
+            sBox[tid] = b;
+        }
+        if (tid < 31) {
+            int hi = blockBase + 256 + tid;
+            if (hi < NUM_BLOCKS) {
+                unsigned int index = sortedBlocks[hi] & BLOCK_INDEX_MASK;
+                sCenter[256 + tid] = blockCenter[index];
+                sBox[256 + tid] = blockBoundingBox[index];
+            }
+        }
+        __syncthreads();
+        if (i < NUM_BLOCKS) {
+            real4 minPos = sCenter[tid] - sBox[tid];
+            real4 maxPos = sCenter[tid] + sBox[tid];
+            int count = min(32, NUM_BLOCKS - i);
+            for (int j = 1; j < count; j++) {
+                real4 blockPos = sCenter[tid + j];
+                real4 width = sBox[tid + j];
+#ifdef USE_PERIODIC
+                real4 center = 0.5f*(maxPos+minPos);
+                APPLY_PERIODIC_TO_POS_WITH_CENTER(blockPos, center)
 #endif
+                minPos = make_real4(min(minPos.x, blockPos.x-width.x), min(minPos.y, blockPos.y-width.y), min(minPos.z, blockPos.z-width.z), 0);
+                maxPos = make_real4(max(maxPos.x, blockPos.x+width.x), max(maxPos.y, blockPos.y+width.y), max(maxPos.z, blockPos.z+width.z), 0);
+            }
+            largeBlockCenter[i] = 0.5f*(maxPos+minPos);
+            largeBlockBoundingBox[i] = half3(trimTo3(0.5f*(maxPos-minPos)));
+        }
+        __syncthreads();
     }
-
-    // Also check whether any atom has moved enough so that we really need to rebuild the neighbor list.
-
-    bool rebuild = forceRebuild;
-    for (int i = threadIdx.x+blockIdx.x*blockDim.x; i < NUM_ATOMS; i += blockDim.x*gridDim.x) {
-        real4 delta = oldPositions[i]-posq[i];
-        if (delta.x*delta.x + delta.y*delta.y + delta.z*delta.z > 0.25f*PADDING*PADDING)
-            rebuild = true;
+#else
+    for (int i = threadIdx.x+blockIdx.x*blockDim.x; i < NUM_BLOCKS; i += blockDim.x*gridDim.x) {
+        unsigned int index = sortedBlocks[i] & BLOCK_INDEX_MASK;
+        sortedBlockCenter[i] = blockCenter[index];
+        sortedBlockBoundingBox[i] = half3(trimTo3(blockBoundingBox[index]));
     }
-    if (rebuild) {
-        rebuildNeighborList[0] = 1;
-        interactionCount[0] = 0;
-        interactionCount[1] = 0;
-    }
+#endif
 }
 
 __device__ int saveSinglePairs(int x, int* atoms, int* flags, int length, unsigned int maxSinglePairs, unsigned int* singlePairCount, int2* singlePairs, int* sumBuffer, volatile unsigned int& pairStartIndex) {
@@ -199,11 +786,15 @@ __device__ int saveSinglePairs(int x, int* atoms, int* flags, int length, unsign
         if (indexInWarp >= i)
             sum += n;
     }
+    int totalPairs = __shfl_sync(0xffffffff, sum, 31);
+    if (totalPairs == 0)
+        return length;
+    unsigned int pStart = 0u;
     if (indexInWarp == 31)
-        pairStartIndex = atomicAdd(singlePairCount,(unsigned int) sum);
-    __syncwarp();
+        pStart = atomicAdd(singlePairCount, (unsigned int) totalPairs);
+    pStart = __shfl_sync(0xffffffff, pStart, 31);
     int prevSum = __shfl_up_sync(0xffffffff, sum, 1);
-    unsigned int pairIndex = pairStartIndex + (indexInWarp > 0 ? prevSum : 0);
+    unsigned int pairIndex = pStart + (indexInWarp > 0 ? prevSum : 0);
     for (int i = indexInWarp; i < length; i += 32) {
         int count = __popc(flags[i]);
         if (count <= MAX_BITS_FOR_PAIRS && pairIndex+count <= maxSinglePairs) {
@@ -285,18 +876,34 @@ __device__ int saveSinglePairs(int x, int* atoms, int* flags, int length, unsign
  * [in] rebuildNeighbourList   - whether or not to execute this kernel
  *
  */
-extern "C" __global__ __launch_bounds__(GROUP_SIZE,3) void findBlocksWithInteractions(real4 periodicBoxSize, real4 invPeriodicBoxSize, real4 periodicBoxVecX, real4 periodicBoxVecY, real4 periodicBoxVecZ,
+extern "C" __global__ __launch_bounds__(GROUP_SIZE,6) void findBlocksWithInteractions(
+#ifdef USE_DEVICE_BOX
+        const real4* __restrict__ deviceBox, real4* __restrict__ lastNLBox,
+#else
+        real4 periodicBoxSize, real4 invPeriodicBoxSize, real4 periodicBoxVecX, real4 periodicBoxVecY, real4 periodicBoxVecZ,
+#endif
         unsigned int* __restrict__ interactionCount, int* __restrict__ interactingTiles, unsigned int* __restrict__ interactingAtoms,
         int2* __restrict__ singlePairs, const real4* __restrict__ posq, unsigned int maxTiles, unsigned int maxSinglePairs, unsigned int startBlockIndex,
         unsigned int numBlocks, unsigned int* __restrict__ sortedBlocks, const real4* __restrict__ sortedBlockCenter, const half3* __restrict__ sortedBlockBoundingBox,
-#ifdef USE_LARGE_BLOCKS
+#if defined(USE_LARGE_BLOCKS) || defined(USE_MORTON_TORUS)
         real4* __restrict__ largeBlockCenter, half3* __restrict__ largeBlockBoundingBox,
 #endif
         const unsigned int* __restrict__ exclusionIndices, const unsigned int* __restrict__ exclusionRowIndices,
-        real4* __restrict__ oldPositions, const int* __restrict__ rebuildNeighborList) {
+        real4* __restrict__ oldPositions, const int* __restrict__ rebuildNeighborList
+#ifdef USE_MORTON_TORUS
+        , const int* __restrict__ numCompactBlocks
+#endif
+        ) {
 
     if (rebuildNeighborList[0] == 0)
         return; // The neighbor list doesn't need to be rebuilt.
+#ifdef USE_DEVICE_BOX
+    real4 periodicBoxSize = deviceBox[0];
+    real4 invPeriodicBoxSize = deviceBox[1];
+    real4 periodicBoxVecX = deviceBox[2];
+    real4 periodicBoxVecY = deviceBox[3];
+    real4 periodicBoxVecZ = deviceBox[4];
+#endif
 
     const int indexInWarp = threadIdx.x%32;
     const int warpStart = threadIdx.x-indexInWarp;
@@ -309,6 +916,14 @@ extern "C" __global__ __launch_bounds__(GROUP_SIZE,3) void findBlocksWithInterac
     __shared__ real4 posBuffer[GROUP_SIZE];
     __shared__ volatile unsigned int workgroupTileIndex[GROUP_SIZE/32];
     __shared__ unsigned int workgroupPairStartIndex[GROUP_SIZE/32];
+#ifdef USE_MORTON_TORUS
+    __shared__ int workgroupCandBuf[32*(GROUP_SIZE/32)];
+    __shared__ unsigned short workgroupRangeStart[64*(GROUP_SIZE/32)];
+    __shared__ unsigned short workgroupRangeEnd[64*(GROUP_SIZE/32)];
+    int* candBuf = workgroupCandBuf + 32*(warpStart/32);
+    unsigned short* rStartBuf = workgroupRangeStart + 64*(warpStart/32);
+    unsigned short* rEndBuf = workgroupRangeEnd + 64*(warpStart/32);
+#endif
     int* sumBuffer = (int*) posBuffer; // Reuse the same buffer to save memory
     int* buffer = workgroupBuffer+BUFFER_SIZE*(warpStart/32);
     int* flagsBuffer = workgroupFlagsBuffer+BUFFER_SIZE*(warpStart/32);
@@ -318,12 +933,21 @@ extern "C" __global__ __launch_bounds__(GROUP_SIZE,3) void findBlocksWithInterac
 
     // Loop over blocks.
     
-    for (int block1 = startBlockIndex+warpIndex; block1 < startBlockIndex+numBlocks; block1 += totalWarps) {
+    for (int wItem = warpIndex; wItem < (int)(numBlocks * WARPS_PER_BLOCK); wItem += totalWarps) {
+        int block1 = startBlockIndex + (int)numBlocks - 1 - (wItem / WARPS_PER_BLOCK);
+#if WARPS_PER_BLOCK > 1
+        int subWarp = wItem % WARPS_PER_BLOCK;
+#else
+        const int subWarp = 0;
+#endif
         // Load data for this block.  Note that all threads in a warp are processing the same block.
         
-        int x = sortedBlocks[block1] & BLOCK_INDEX_MASK;
+        unsigned int sb1 = sortedBlocks[block1];
+        int x = sb1 & BLOCK_INDEX_MASK;
         real4 blockCenterX = sortedBlockCenter[block1];
         real3 blockSizeX = sortedBlockBoundingBox[block1].toReal3();
+        real rX = PADDED_CUTOFF + blockCenterX.w + (real)1e-4f;
+        real rX2 = rX * rX;
         int neighborsInBuffer = 0;
         real4 pos1 = posq[x*TILE_SIZE+indexInWarp];
 #ifdef USE_PERIODIC
@@ -349,169 +973,508 @@ extern "C" __global__ __launch_bounds__(GROUP_SIZE,3) void findBlocksWithInterac
         for (int j = indexInWarp; j < numExclusions; j += 32)
             exclusionsForX[j] = exclusionIndices[exclusionStart+j];
         if (MAX_EXCLUSIONS > 32)
-            __syncthreads();
+            __syncwarp();
         
         // Loop over atom blocks to search for neighbors.  The threads in a warp compare block1 against 32
         // other blocks in parallel.
 
-#ifdef USE_LARGE_BLOCKS
-        int largeBlockFlags = 0;
-        int loadedLargeBlocks = 0;
-#endif
-        for (int block2Base = block1+1; block2Base < NUM_BLOCKS; block2Base += 32) {
-#ifdef USE_LARGE_BLOCKS
-            if (loadedLargeBlocks == 0) {
-                // Check the next set of large blocks.
+#ifdef USE_MORTON_TORUS
+        const int numCompact = (startBlockIndex == 0 && numBlocks == NUM_BLOCKS ? numCompactBlocks[512] : 0);
+        int rangeCount = 0;
+        int candCount = 0;
+        int c1 = (int)(sb1 >> BIN_SHIFT);
+        int numCellSteps = 0;
+        if (block1 < numCompact) {
+            if (subWarp == 0) {
+                int ownEnd = numCompactBlocks[c1 + 1];
+                if (block1 + 1 < ownEnd) {
+                    if (indexInWarp == 0) {
+                        rStartBuf[rangeCount] = (unsigned short)(block1 + 1);
+                        rEndBuf[rangeCount] = (unsigned short)ownEnd;
+                    }
+                    rangeCount++;
+                }
+            }
+            if (numCompact < NUM_BLOCKS) {
+                int rLen = NUM_BLOCKS - numCompact;
+                int sStart = numCompact + (subWarp * rLen) / WARPS_PER_BLOCK;
+                int sEnd = numCompact + ((subWarp + 1) * rLen) / WARPS_PER_BLOCK;
+                if (sStart < sEnd) {
+                    if (indexInWarp == 0) {
+                        rStartBuf[rangeCount] = (unsigned short)sStart;
+                        rEndBuf[rangeCount] = (unsigned short)sEnd;
+                    }
+                    rangeCount++;
+                }
+            }
+            int halfCount = (c1 < 256 ? 256 : 255);
+            numCellSteps = (halfCount - subWarp + WARPS_PER_BLOCK - 1) / WARPS_PER_BLOCK;
+        }
+        else {
+            int rLen = NUM_BLOCKS - (block1 + 1);
+            if (rLen > 0) {
+                int sStart = (block1 + 1) + (subWarp * rLen) / WARPS_PER_BLOCK;
+                int sEnd = (block1 + 1) + ((subWarp + 1) * rLen) / WARPS_PER_BLOCK;
+                if (sStart < sEnd) {
+                    if (indexInWarp == 0) {
+                        rStartBuf[rangeCount] = (unsigned short)sStart;
+                        rEndBuf[rangeCount] = (unsigned short)sEnd;
+                    }
+                    rangeCount++;
+                }
+            }
+        }
+        __syncwarp();
 
-                int largeBlockIndex = block2Base + 32*indexInWarp;
-                bool includeLargeBlock = false;
-                if (largeBlockIndex < NUM_BLOCKS) {
-                    real4 largeCenter = largeBlockCenter[largeBlockIndex];
-                    real3 largeSize = largeBlockBoundingBox[largeBlockIndex].toReal3();
-                    real4 blockDelta = blockCenterX-largeCenter;
+        int loopLimit = (numCellSteps > 0 ? numCellSteps : 1);
+        for (int stepBase = 0; stepBase < loopLimit; stepBase += 32) {
+            if (stepBase < numCellSteps) {
+                int step = stepBase + indexInWarp;
+                bool passCell = false;
+                int c2Start = 0, c2End = 0;
+                if (step < numCellSteps) {
+                    int offset = step * WARPS_PER_BLOCK + subWarp + 1;
+                    int c2 = (c1 + offset) & 511;
+                    c2Start = numCompactBlocks[c2];
+                    c2End = numCompactBlocks[c2 + 1];
+                    if (c2Start < c2End) {
+                        real4 cellCenter = largeBlockCenter[c2];
+                        real3 cellSize = largeBlockBoundingBox[c2].toReal3();
+                        real4 cDelta = blockCenterX - cellCenter;
+#ifdef USE_PERIODIC
+                        APPLY_PERIODIC_TO_DELTA(cDelta)
+#endif
+                        cDelta.x = max(0.0f, fabs(cDelta.x) - blockSizeX.x - cellSize.x);
+                        cDelta.y = max(0.0f, fabs(cDelta.y) - blockSizeX.y - cellSize.y);
+                        cDelta.z = max(0.0f, fabs(cDelta.z) - blockSizeX.z - cellSize.z);
+                        passCell = (cDelta.x*cDelta.x + cDelta.y*cDelta.y + cDelta.z*cDelta.z < PADDED_CUTOFF_SQUARED);
+                    }
+                }
+                unsigned int passMask = (unsigned int)BALLOT(passCell);
+                if (passCell) {
+                    int slot = rangeCount + __popc(passMask & (unsigned int)warpMask);
+                    rStartBuf[slot] = (unsigned short)c2Start;
+                    rEndBuf[slot] = (unsigned short)c2End;
+                }
+                rangeCount += __popc(passMask);
+                __syncwarp();
+            }
+            bool isLast = (stepBase + 32 >= numCellSteps);
+            if (rangeCount < 32 && !(isLast && (rangeCount > 0 || candCount > 0)))
+                continue;
+
+            int rIdx = 0;
+            int curPos = (rangeCount > 0 ? (int)rStartBuf[0] : 0);
+            int curEnd = (rangeCount > 0 ? (int)rEndBuf[0] : 0);
+            while (true) {
+                while (candCount < 32 && rIdx < rangeCount) {
+                    int take = min(32 - candCount, curEnd - curPos);
+                    if (indexInWarp < take)
+                        candBuf[candCount + indexInWarp] = curPos + indexInWarp;
+                    candCount += take;
+                    curPos += take;
+                    if (curPos >= curEnd) {
+                        rIdx++;
+                        if (rIdx < rangeCount) {
+                            curPos = (int)rStartBuf[rIdx];
+                            curEnd = (int)rEndBuf[rIdx];
+                        }
+                    }
+                }
+                if (candCount == 0 || (candCount < 32 && !isLast))
+                    break;
+                int batchCount = candCount;
+                candCount = 0;
+                __syncwarp();
+
+                int block2 = (indexInWarp < batchCount ? candBuf[indexInWarp] : -1);
+                bool includeBlock2 = (block2 >= 0);
+                real4 s1BlockCenterY = make_real4(0, 0, 0, 0);
+                int s1Y = 0;
+                if (includeBlock2) {
+                    s1BlockCenterY = sortedBlockCenter[block2];
+                    real3 blockSizeY = sortedBlockBoundingBox[block2].toReal3();
+                    real4 blockDelta = blockCenterX-s1BlockCenterY;
 #ifdef USE_PERIODIC
                     APPLY_PERIODIC_TO_DELTA(blockDelta)
 #endif
-                    blockDelta.x = max(0.0f, fabs(blockDelta.x)-blockSizeX.x-largeSize.x);
-                    blockDelta.y = max(0.0f, fabs(blockDelta.y)-blockSizeX.y-largeSize.y);
-                    blockDelta.z = max(0.0f, fabs(blockDelta.z)-blockSizeX.z-largeSize.z);
-                    includeLargeBlock = (blockDelta.x*blockDelta.x+blockDelta.y*blockDelta.y+blockDelta.z*blockDelta.z < PADDED_CUTOFF_SQUARED);
+                    includeBlock2 &= (blockDelta.x*blockDelta.x+blockDelta.y*blockDelta.y+blockDelta.z*blockDelta.z < (PADDED_CUTOFF+blockCenterX.w+s1BlockCenterY.w)*(PADDED_CUTOFF+blockCenterX.w+s1BlockCenterY.w));
+                    blockDelta.x = max(0.0f, fabs(blockDelta.x)-blockSizeX.x-blockSizeY.x);
+                    blockDelta.y = max(0.0f, fabs(blockDelta.y)-blockSizeX.y-blockSizeY.y);
+                    blockDelta.z = max(0.0f, fabs(blockDelta.z)-blockSizeX.z-blockSizeY.z);
+                    includeBlock2 &= (blockDelta.x*blockDelta.x+blockDelta.y*blockDelta.y+blockDelta.z*blockDelta.z < PADDED_CUTOFF_SQUARED);
+                    if (includeBlock2) {
+                        s1Y = sortedBlocks[block2] & BLOCK_INDEX_MASK;
+                        #pragma unroll 4 // (MAX_EXCLUSIONS)
+                        for (int k = 0; k < numExclusions; k++)
+                            includeBlock2 &= (exclusionsForX[k] != s1Y);
+                    }
+                }
+
+                // Loop over any blocks we identified as potentially containing neighbors.
+
+                int includeBlockFlags = BALLOT(includeBlock2);
+                while (includeBlockFlags != 0) {
+                    int i = __ffs(includeBlockFlags)-1;
+                    includeBlockFlags &= includeBlockFlags-1;
+                    int y = __shfl_sync(0xffffffff, s1Y, i);
+
+                    // Check each atom in block Y for interactions.
+
+                    real4 blockCenterY;
+                    blockCenterY.x = __shfl_sync(0xffffffff, s1BlockCenterY.x, i);
+                    blockCenterY.y = __shfl_sync(0xffffffff, s1BlockCenterY.y, i);
+                    blockCenterY.z = __shfl_sync(0xffffffff, s1BlockCenterY.z, i);
+                    blockCenterY.w = __shfl_sync(0xffffffff, s1BlockCenterY.w, i);
+                    real3 atomDelta = trimTo3(posBuffer[warpStart+indexInWarp])-trimTo3(blockCenterY);
+#ifdef USE_PERIODIC
+                    APPLY_PERIODIC_TO_DELTA(atomDelta)
+#endif
+                    unsigned int atomFlags = (unsigned int)BALLOT(atomDelta.x*atomDelta.x+atomDelta.y*atomDelta.y+atomDelta.z*atomDelta.z < (PADDED_CUTOFF+blockCenterY.w)*(PADDED_CUTOFF+blockCenterY.w));
+                    if (atomFlags == 0u)
+                        continue;
+
+                    int atom2 = y*TILE_SIZE+indexInWarp;
+                    real4 pos2 = posq[atom2];
+                    bool atom2Near = true;
+#ifdef USE_PERIODIC
+                    if (singlePeriodicCopy) {
+                        APPLY_PERIODIC_TO_POS_WITH_CENTER(pos2, blockCenterX)
+                        real dx2 = pos2.x - blockCenterX.x;
+                        real dy2 = pos2.y - blockCenterX.y;
+                        real dz2 = pos2.z - blockCenterX.z;
+                        atom2Near = (atom2 < NUM_ATOMS && (dx2*dx2 + dy2*dy2 + dz2*dz2 < rX2));
+                        if (!__any_sync(0xffffffff, atom2Near))
+                            continue;
+                    }
+#endif
+                    pos2.w = 0.5f * (pos2.x * pos2.x + pos2.y * pos2.y + pos2.z * pos2.z);
+
+                    int interacts = 0;
+                    if (atom2 < NUM_ATOMS && atom2Near) {
+#ifdef USE_PERIODIC
+                        if (!singlePeriodicCopy) {
+                            unsigned int af = atomFlags;
+                            while (af != 0u) {
+                                int j = __ffs(af) - 1;
+                                af &= af - 1u;
+                                real3 delta = trimTo3(pos2)-trimTo3(posBuffer[warpStart+j]);
+                                APPLY_PERIODIC_TO_DELTA(delta)
+                                interacts |= (delta.x*delta.x+delta.y*delta.y+delta.z*delta.z < PADDED_CUTOFF_SQUARED ? 1<<j : 0);
+                            }
+                        }
+                        else {
+#endif
+                            if (atomFlags & 0x000000ffu) {
+                                #pragma unroll
+                                for (int j = 0; j < 8; j++) {
+                                    real4 posj = posBuffer[warpStart+j];
+                                    real halfDist2 = posj.w + pos2.w - posj.x*pos2.x - posj.y*pos2.y - posj.z*pos2.z;
+                                    interacts |= (halfDist2 < 0.5f * PADDED_CUTOFF_SQUARED ? 1<<j : 0);
+                                }
+                            }
+                            if (atomFlags & 0x0000ff00u) {
+                                #pragma unroll
+                                for (int j = 8; j < 16; j++) {
+                                    real4 posj = posBuffer[warpStart+j];
+                                    real halfDist2 = posj.w + pos2.w - posj.x*pos2.x - posj.y*pos2.y - posj.z*pos2.z;
+                                    interacts |= (halfDist2 < 0.5f * PADDED_CUTOFF_SQUARED ? 1<<j : 0);
+                                }
+                            }
+                            if (atomFlags & 0x00ff0000u) {
+                                #pragma unroll
+                                for (int j = 16; j < 24; j++) {
+                                    real4 posj = posBuffer[warpStart+j];
+                                    real halfDist2 = posj.w + pos2.w - posj.x*pos2.x - posj.y*pos2.y - posj.z*pos2.z;
+                                    interacts |= (halfDist2 < 0.5f * PADDED_CUTOFF_SQUARED ? 1<<j : 0);
+                                }
+                            }
+                            if (atomFlags & 0xff000000u) {
+                                #pragma unroll
+                                for (int j = 24; j < 32; j++) {
+                                    real4 posj = posBuffer[warpStart+j];
+                                    real halfDist2 = posj.w + pos2.w - posj.x*pos2.x - posj.y*pos2.y - posj.z*pos2.z;
+                                    interacts |= (halfDist2 < 0.5f * PADDED_CUTOFF_SQUARED ? 1<<j : 0);
+                                }
+                            }
+#ifdef USE_PERIODIC
+                        }
+#endif
+                    }
+
+                    // Add any interacting atoms to the buffer.
+
+                    int includeAtomFlags = BALLOT(interacts);
+                    if (interacts) {
+                        int index = neighborsInBuffer+__popc(includeAtomFlags&warpMask);
+                        buffer[index] = atom2;
+                        flagsBuffer[index] = interacts;
+                    }
+                    neighborsInBuffer += __popc(includeAtomFlags);
+                    if (neighborsInBuffer > BUFFER_SIZE-TILE_SIZE) {
+                        // Store the new tiles to memory.
+
+#if MAX_BITS_FOR_PAIRS > 0
+                        neighborsInBuffer = saveSinglePairs(x, buffer, flagsBuffer, neighborsInBuffer, maxSinglePairs, &interactionCount[1], singlePairs, sumBuffer+warpStart, pairStartIndex);
+#endif
+                        unsigned int tilesToStore = neighborsInBuffer/TILE_SIZE;
+                        if (tilesToStore > 0) {
+                            if (indexInWarp == 0)
+                                tileStartIndex = atomicAdd(&interactionCount[0], tilesToStore);
+                            unsigned int newTileStartIndex = tileStartIndex;
+                            if (newTileStartIndex+tilesToStore <= maxTiles) {
+                                if (indexInWarp < tilesToStore)
+                                    interactingTiles[newTileStartIndex+indexInWarp] = x;
+                                #pragma unroll 8 // (GROUP_SIZE / TILE_SIZE)
+                                for (int j = 0; j < tilesToStore; j++)
+                                    interactingAtoms[(newTileStartIndex+j)*TILE_SIZE+indexInWarp] = buffer[indexInWarp+j*TILE_SIZE];
+                            }
+                            if (indexInWarp+TILE_SIZE*tilesToStore < BUFFER_SIZE) {
+                                buffer[indexInWarp] = buffer[indexInWarp+TILE_SIZE*tilesToStore];
+                                flagsBuffer[indexInWarp] = flagsBuffer[indexInWarp+TILE_SIZE*tilesToStore];
+                            }
+                            neighborsInBuffer -= TILE_SIZE*tilesToStore;
+                        }
+                    }
+                }
+            }
+            rangeCount = 0;
+        }
+#else
+        int rangeStarts[1], rangeEnds[1];
+        int numRanges;
+        {
+            rangeStarts[0] = block1 + 1;
+            rangeEnds[0] = NUM_BLOCKS;
+            numRanges = 1;
+        }
+
+        for (int rangeIdx = 0; rangeIdx < numRanges; rangeIdx++) {
+            int rStart = rangeStarts[rangeIdx];
+            int rEnd = rangeEnds[rangeIdx];
+#if WARPS_PER_BLOCK > 1
+            if (rStart < rEnd) {
+                int rLen = rEnd - rStart;
+                int sStart = rStart + (subWarp * rLen) / WARPS_PER_BLOCK;
+                int sEnd = rStart + ((subWarp + 1) * rLen) / WARPS_PER_BLOCK;
+                rStart = sStart;
+                rEnd = sEnd;
+            }
+#endif
+            if (rStart >= rEnd)
+                continue;
+#ifdef USE_LARGE_BLOCKS
+            int largeBlockFlags = 0;
+            int loadedLargeBlocks = 0;
+#endif
+            for (int block2Base = rStart; block2Base < rEnd; block2Base += 32) {
+#ifdef USE_LARGE_BLOCKS
+                if (loadedLargeBlocks == 0) {
+                    // Check the next set of large blocks.
+
+                    int largeBlockIndex = block2Base + 32*indexInWarp;
+                    bool includeLargeBlock = false;
+                    if (largeBlockIndex < rEnd) {
+                        real4 largeCenter = largeBlockCenter[largeBlockIndex];
+                        real3 largeSize = largeBlockBoundingBox[largeBlockIndex].toReal3();
+                        real4 blockDelta = blockCenterX-largeCenter;
+#ifdef USE_PERIODIC
+                        APPLY_PERIODIC_TO_DELTA(blockDelta)
+#endif
+                        blockDelta.x = max(0.0f, fabs(blockDelta.x)-blockSizeX.x-largeSize.x);
+                        blockDelta.y = max(0.0f, fabs(blockDelta.y)-blockSizeX.y-largeSize.y);
+                        blockDelta.z = max(0.0f, fabs(blockDelta.z)-blockSizeX.z-largeSize.z);
+                        includeLargeBlock = (blockDelta.x*blockDelta.x+blockDelta.y*blockDelta.y+blockDelta.z*blockDelta.z < PADDED_CUTOFF_SQUARED);
+#ifdef TRICLINIC
+                        // The calculation to find the nearest periodic copy is only guaranteed to work if the nearest copy is less than half a box width away.
+                        // If there's any possibility we might have missed it, do a detailed check.
+
+                        if (periodicBoxSize.z/2-blockSizeX.z-largeSize.z < PADDED_CUTOFF || periodicBoxSize.y/2-blockSizeX.y-largeSize.y < PADDED_CUTOFF)
+                            includeLargeBlock = true;
+#endif
+                    }
+                    largeBlockFlags = BALLOT(includeLargeBlock);
+                    loadedLargeBlocks = 32;
+                }
+                loadedLargeBlocks--;
+                if ((largeBlockFlags&1) == 0) {
+                    // None of the next 32 blocks interact with block 1.
+
+                    largeBlockFlags >>= 1;
+                    continue;
+                }
+                largeBlockFlags >>= 1;
+#endif
+                int block2 = block2Base+indexInWarp;
+                bool includeBlock2 = (block2 < rEnd);
+                bool forceInclude = false;
+                real4 s1BlockCenterY = make_real4(0, 0, 0, 0);
+                int s1Y = 0;
+                if (includeBlock2) {
+                    s1BlockCenterY = sortedBlockCenter[block2];
+                    real3 blockSizeY = sortedBlockBoundingBox[block2].toReal3();
+                    real4 blockDelta = blockCenterX-s1BlockCenterY;
+#ifdef USE_PERIODIC
+                    APPLY_PERIODIC_TO_DELTA(blockDelta)
+#endif
+                    includeBlock2 &= (blockDelta.x*blockDelta.x+blockDelta.y*blockDelta.y+blockDelta.z*blockDelta.z < (PADDED_CUTOFF+blockCenterX.w+s1BlockCenterY.w)*(PADDED_CUTOFF+blockCenterX.w+s1BlockCenterY.w));
+                    blockDelta.x = max(0.0f, fabs(blockDelta.x)-blockSizeX.x-blockSizeY.x);
+                    blockDelta.y = max(0.0f, fabs(blockDelta.y)-blockSizeX.y-blockSizeY.y);
+                    blockDelta.z = max(0.0f, fabs(blockDelta.z)-blockSizeX.z-blockSizeY.z);
+                    includeBlock2 &= (blockDelta.x*blockDelta.x+blockDelta.y*blockDelta.y+blockDelta.z*blockDelta.z < PADDED_CUTOFF_SQUARED);
 #ifdef TRICLINIC
                     // The calculation to find the nearest periodic copy is only guaranteed to work if the nearest copy is less than half a box width away.
                     // If there's any possibility we might have missed it, do a detailed check.
 
-                    if (periodicBoxSize.z/2-blockSizeX.z-largeSize.z < PADDED_CUTOFF || periodicBoxSize.y/2-blockSizeX.y-largeSize.y < PADDED_CUTOFF)
-                        includeLargeBlock = true;
+                    if (periodicBoxSize.z/2-blockSizeX.z-blockSizeY.z < PADDED_CUTOFF || periodicBoxSize.y/2-blockSizeX.y-blockSizeY.y < PADDED_CUTOFF)
+                        includeBlock2 = forceInclude = true;
 #endif
-                }
-                largeBlockFlags = BALLOT(includeLargeBlock);
-                loadedLargeBlocks = 32;
-            }
-            loadedLargeBlocks--;
-            if ((largeBlockFlags&1) == 0) {
-                // None of the next 32 blocks interact with block 1.
-
-                largeBlockFlags >>= 1;
-                continue;
-            }
-            largeBlockFlags >>= 1;
-#endif
-            int block2 = block2Base+indexInWarp;
-            bool includeBlock2 = (block2 < NUM_BLOCKS);
-            bool forceInclude = false;
-            if (includeBlock2) {
-                real4 blockCenterY = sortedBlockCenter[block2];
-                real3 blockSizeY = sortedBlockBoundingBox[block2].toReal3();
-                real4 blockDelta = blockCenterX-blockCenterY;
-#ifdef USE_PERIODIC
-                APPLY_PERIODIC_TO_DELTA(blockDelta)
-#endif
-                includeBlock2 &= (blockDelta.x*blockDelta.x+blockDelta.y*blockDelta.y+blockDelta.z*blockDelta.z < (PADDED_CUTOFF+blockCenterX.w+blockCenterY.w)*(PADDED_CUTOFF+blockCenterX.w+blockCenterY.w));
-                blockDelta.x = max(0.0f, fabs(blockDelta.x)-blockSizeX.x-blockSizeY.x);
-                blockDelta.y = max(0.0f, fabs(blockDelta.y)-blockSizeX.y-blockSizeY.y);
-                blockDelta.z = max(0.0f, fabs(blockDelta.z)-blockSizeX.z-blockSizeY.z);
-                includeBlock2 &= (blockDelta.x*blockDelta.x+blockDelta.y*blockDelta.y+blockDelta.z*blockDelta.z < PADDED_CUTOFF_SQUARED);
-#ifdef TRICLINIC
-                // The calculation to find the nearest periodic copy is only guaranteed to work if the nearest copy is less than half a box width away.
-                // If there's any possibility we might have missed it, do a detailed check.
-
-                if (periodicBoxSize.z/2-blockSizeX.z-blockSizeY.z < PADDED_CUTOFF || periodicBoxSize.y/2-blockSizeX.y-blockSizeY.y < PADDED_CUTOFF)
-                    includeBlock2 = forceInclude = true;
-#endif
-                if (includeBlock2) {
-                    int y = sortedBlocks[block2] & BLOCK_INDEX_MASK;
-                    #pragma unroll 4 // (MAX_EXCLUSIONS)
-                    for (int k = 0; k < numExclusions; k++)
-                        includeBlock2 &= (exclusionsForX[k] != y);
-                }
-            }
-            
-            // Loop over any blocks we identified as potentially containing neighbors.
-            
-            int includeBlockFlags = BALLOT(includeBlock2);
-            int forceIncludeFlags = BALLOT(forceInclude);
-            while (includeBlockFlags != 0) {
-                int i = __ffs(includeBlockFlags)-1;
-                includeBlockFlags &= includeBlockFlags-1;
-                forceInclude = (forceIncludeFlags>>i) & 1;
-                int y = sortedBlocks[block2Base+i] & BLOCK_INDEX_MASK;
-
-                // Check each atom in block Y for interactions.
-
-                int atom2 = y*TILE_SIZE+indexInWarp;
-                real4 pos2 = posq[atom2];
-#ifdef USE_PERIODIC
-                if (singlePeriodicCopy) {
-                    APPLY_PERIODIC_TO_POS_WITH_CENTER(pos2, blockCenterX)
-                }
-#endif
-                pos2.w = 0.5f * (pos2.x * pos2.x + pos2.y * pos2.y + pos2.z * pos2.z);
-
-                real4 blockCenterY = sortedBlockCenter[block2Base+i];
-                real3 atomDelta = trimTo3(posBuffer[warpStart+indexInWarp])-trimTo3(blockCenterY);
-#ifdef USE_PERIODIC
-                APPLY_PERIODIC_TO_DELTA(atomDelta)
-#endif
-                int atomFlags = BALLOT(forceInclude || atomDelta.x*atomDelta.x+atomDelta.y*atomDelta.y+atomDelta.z*atomDelta.z < (PADDED_CUTOFF+blockCenterY.w)*(PADDED_CUTOFF+blockCenterY.w));
-                int interacts = 0;
-                if (atom2 < NUM_ATOMS && atomFlags != 0) {
-#ifdef USE_PERIODIC
-                    if (!singlePeriodicCopy) {
-                        int first = __ffs(atomFlags)-1;
-                        int last = 32-__clz(atomFlags);
-                        for (int j = first; j < last; j++) {
-                            real3 delta = trimTo3(pos2)-trimTo3(posBuffer[warpStart+j]);
-                            APPLY_PERIODIC_TO_DELTA(delta)
-                            interacts |= (delta.x*delta.x+delta.y*delta.y+delta.z*delta.z < PADDED_CUTOFF_SQUARED ? 1<<j : 0);
-                        }
+                    if (includeBlock2) {
+                        s1Y = sortedBlocks[block2] & BLOCK_INDEX_MASK;
+                        #pragma unroll 4 // (MAX_EXCLUSIONS)
+                        for (int k = 0; k < numExclusions; k++)
+                            includeBlock2 &= (exclusionsForX[k] != s1Y);
                     }
-                    else {
-#endif
-                        #pragma unroll
-                        for (int j = 0; j < 32; j++) {
-                            real4 posj = posBuffer[warpStart+j];
-                            real halfDist2 = posj.w + pos2.w - posj.x*pos2.x - posj.y*pos2.y - posj.z*pos2.z;
-                            interacts |= (halfDist2 < 0.5f * PADDED_CUTOFF_SQUARED ? 1<<j : 0);
-                        }
-#ifdef USE_PERIODIC
-                    }
-#endif
                 }
                 
-                // Add any interacting atoms to the buffer.
+                // Loop over any blocks we identified as potentially containing neighbors.
                 
-                int includeAtomFlags = BALLOT(interacts);
-                if (interacts) {
-                    int index = neighborsInBuffer+__popc(includeAtomFlags&warpMask);
-                    buffer[index] = atom2;
-                    flagsBuffer[index] = interacts;
-                }
-                neighborsInBuffer += __popc(includeAtomFlags);
-                if (neighborsInBuffer > BUFFER_SIZE-TILE_SIZE) {
-                    // Store the new tiles to memory.
+                int includeBlockFlags = BALLOT(includeBlock2);
+                int forceIncludeFlags = BALLOT(forceInclude);
+                while (includeBlockFlags != 0) {
+                    int i = __ffs(includeBlockFlags)-1;
+                    includeBlockFlags &= includeBlockFlags-1;
+                    forceInclude = (forceIncludeFlags>>i) & 1;
+                    int y = __shfl_sync(0xffffffff, s1Y, i);
+
+                    // Check each atom in block Y for interactions.
+
+                    real4 blockCenterY;
+                    blockCenterY.x = __shfl_sync(0xffffffff, s1BlockCenterY.x, i);
+                    blockCenterY.y = __shfl_sync(0xffffffff, s1BlockCenterY.y, i);
+                    blockCenterY.z = __shfl_sync(0xffffffff, s1BlockCenterY.z, i);
+                    blockCenterY.w = __shfl_sync(0xffffffff, s1BlockCenterY.w, i);
+                    real3 atomDelta = trimTo3(posBuffer[warpStart+indexInWarp])-trimTo3(blockCenterY);
+#ifdef USE_PERIODIC
+                    APPLY_PERIODIC_TO_DELTA(atomDelta)
+#endif
+                    unsigned int atomFlags = (unsigned int)BALLOT(forceInclude || atomDelta.x*atomDelta.x+atomDelta.y*atomDelta.y+atomDelta.z*atomDelta.z < (PADDED_CUTOFF+blockCenterY.w)*(PADDED_CUTOFF+blockCenterY.w));
+                    if (atomFlags == 0u)
+                        continue;
+
+                    int atom2 = y*TILE_SIZE+indexInWarp;
+                    real4 pos2 = posq[atom2];
+                    bool atom2Near = true;
+#ifdef USE_PERIODIC
+                    if (singlePeriodicCopy) {
+                        APPLY_PERIODIC_TO_POS_WITH_CENTER(pos2, blockCenterX)
+                        real dx2 = pos2.x - blockCenterX.x;
+                        real dy2 = pos2.y - blockCenterX.y;
+                        real dz2 = pos2.z - blockCenterX.z;
+                        atom2Near = (atom2 < NUM_ATOMS && (forceInclude || dx2*dx2 + dy2*dy2 + dz2*dz2 < rX2));
+                        if (!__any_sync(0xffffffff, atom2Near))
+                            continue;
+                    }
+#else
+                    {
+                        real dx2 = pos2.x - blockCenterX.x;
+                        real dy2 = pos2.y - blockCenterX.y;
+                        real dz2 = pos2.z - blockCenterX.z;
+                        atom2Near = (atom2 < NUM_ATOMS && (forceInclude || dx2*dx2 + dy2*dy2 + dz2*dz2 < rX2));
+                        if (!__any_sync(0xffffffff, atom2Near))
+                            continue;
+                    }
+#endif
+                    pos2.w = 0.5f * (pos2.x * pos2.x + pos2.y * pos2.y + pos2.z * pos2.z);
+
+                    int interacts = 0;
+                    if (atom2 < NUM_ATOMS && atom2Near) {
+#ifdef USE_PERIODIC
+                        if (!singlePeriodicCopy) {
+                            unsigned int af = atomFlags;
+                            while (af != 0u) {
+                                int j = __ffs(af) - 1;
+                                af &= af - 1u;
+                                real3 delta = trimTo3(pos2)-trimTo3(posBuffer[warpStart+j]);
+                                APPLY_PERIODIC_TO_DELTA(delta)
+                                interacts |= (delta.x*delta.x+delta.y*delta.y+delta.z*delta.z < PADDED_CUTOFF_SQUARED ? 1<<j : 0);
+                            }
+                        }
+                        else {
+#endif
+                            if (atomFlags & 0x000000ffu) {
+                                #pragma unroll
+                                for (int j = 0; j < 8; j++) {
+                                    real4 posj = posBuffer[warpStart+j];
+                                    real halfDist2 = posj.w + pos2.w - posj.x*pos2.x - posj.y*pos2.y - posj.z*pos2.z;
+                                    interacts |= (halfDist2 < 0.5f * PADDED_CUTOFF_SQUARED ? 1<<j : 0);
+                                }
+                            }
+                            if (atomFlags & 0x0000ff00u) {
+                                #pragma unroll
+                                for (int j = 8; j < 16; j++) {
+                                    real4 posj = posBuffer[warpStart+j];
+                                    real halfDist2 = posj.w + pos2.w - posj.x*pos2.x - posj.y*pos2.y - posj.z*pos2.z;
+                                    interacts |= (halfDist2 < 0.5f * PADDED_CUTOFF_SQUARED ? 1<<j : 0);
+                                }
+                            }
+                            if (atomFlags & 0x00ff0000u) {
+                                #pragma unroll
+                                for (int j = 16; j < 24; j++) {
+                                    real4 posj = posBuffer[warpStart+j];
+                                    real halfDist2 = posj.w + pos2.w - posj.x*pos2.x - posj.y*pos2.y - posj.z*pos2.z;
+                                    interacts |= (halfDist2 < 0.5f * PADDED_CUTOFF_SQUARED ? 1<<j : 0);
+                                }
+                            }
+                            if (atomFlags & 0xff000000u) {
+                                #pragma unroll
+                                for (int j = 24; j < 32; j++) {
+                                    real4 posj = posBuffer[warpStart+j];
+                                    real halfDist2 = posj.w + pos2.w - posj.x*pos2.x - posj.y*pos2.y - posj.z*pos2.z;
+                                    interacts |= (halfDist2 < 0.5f * PADDED_CUTOFF_SQUARED ? 1<<j : 0);
+                                }
+                            }
+#ifdef USE_PERIODIC
+                        }
+#endif
+                    }
                     
+                    // Add any interacting atoms to the buffer.
+                    
+                    int includeAtomFlags = BALLOT(interacts);
+                    if (interacts) {
+                        int index = neighborsInBuffer+__popc(includeAtomFlags&warpMask);
+                        buffer[index] = atom2;
+                        flagsBuffer[index] = interacts;
+                    }
+                    neighborsInBuffer += __popc(includeAtomFlags);
+                    if (neighborsInBuffer > BUFFER_SIZE-TILE_SIZE) {
+                        // Store the new tiles to memory.
+                        
 #if MAX_BITS_FOR_PAIRS > 0
-                    neighborsInBuffer = saveSinglePairs(x, buffer, flagsBuffer, neighborsInBuffer, maxSinglePairs, &interactionCount[1], singlePairs, sumBuffer+warpStart, pairStartIndex);
+                        neighborsInBuffer = saveSinglePairs(x, buffer, flagsBuffer, neighborsInBuffer, maxSinglePairs, &interactionCount[1], singlePairs, sumBuffer+warpStart, pairStartIndex);
 #endif
-                    unsigned int tilesToStore = neighborsInBuffer/TILE_SIZE;
-                    if (tilesToStore > 0) {
-                        if (indexInWarp == 0)
-                            tileStartIndex = atomicAdd(&interactionCount[0], tilesToStore);
-                        unsigned int newTileStartIndex = tileStartIndex;
-                        if (newTileStartIndex+tilesToStore <= maxTiles) {
-                            if (indexInWarp < tilesToStore)
-                                interactingTiles[newTileStartIndex+indexInWarp] = x;
-                            #pragma unroll 8 // (GROUP_SIZE / TILE_SIZE)
-                            for (int j = 0; j < tilesToStore; j++)
-                                interactingAtoms[(newTileStartIndex+j)*TILE_SIZE+indexInWarp] = buffer[indexInWarp+j*TILE_SIZE];
+                        unsigned int tilesToStore = neighborsInBuffer/TILE_SIZE;
+                        if (tilesToStore > 0) {
+                            if (indexInWarp == 0)
+                                tileStartIndex = atomicAdd(&interactionCount[0], tilesToStore);
+                            unsigned int newTileStartIndex = tileStartIndex;
+                            if (newTileStartIndex+tilesToStore <= maxTiles) {
+                                if (indexInWarp < tilesToStore)
+                                    interactingTiles[newTileStartIndex+indexInWarp] = x;
+                                #pragma unroll 8 // (GROUP_SIZE / TILE_SIZE)
+                                for (int j = 0; j < tilesToStore; j++)
+                                    interactingAtoms[(newTileStartIndex+j)*TILE_SIZE+indexInWarp] = buffer[indexInWarp+j*TILE_SIZE];
+                            }
+                            if (indexInWarp+TILE_SIZE*tilesToStore < BUFFER_SIZE)
+                                buffer[indexInWarp] = buffer[indexInWarp+TILE_SIZE*tilesToStore];
+                            neighborsInBuffer -= TILE_SIZE*tilesToStore;
                         }
-                        if (indexInWarp+TILE_SIZE*tilesToStore < BUFFER_SIZE)
-                            buffer[indexInWarp] = buffer[indexInWarp+TILE_SIZE*tilesToStore];
-                        neighborsInBuffer -= TILE_SIZE*tilesToStore;
                     }
                 }
             }
         }
+#endif
         
         // If we have a partially filled buffer,  store it to memory.
         
@@ -538,4 +1501,8 @@ extern "C" __global__ __launch_bounds__(GROUP_SIZE,3) void findBlocksWithInterac
     
     for (int i = threadIdx.x+blockIdx.x*blockDim.x; i < NUM_ATOMS; i += blockDim.x*gridDim.x)
         oldPositions[i] = posq[i];
+#ifdef USE_DEVICE_BOX
+    if (blockIdx.x == 0 && threadIdx.x == 0)
+        lastNLBox[0] = deviceBox[0];
+#endif
 }

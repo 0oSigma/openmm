@@ -79,7 +79,8 @@ private:
     CudaContext& context;
     cufftHandle fftForward;
     cufftHandle fftBackward;
-    bool realToComplex, hasInitialized;
+    CUstream lastForwardStream, lastBackwardStream;
+    bool realToComplex, hasInitialized, hasSetForwardStream, hasSetBackwardStream;
 };
 
 } // namespace OpenMM

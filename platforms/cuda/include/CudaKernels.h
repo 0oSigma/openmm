@@ -45,7 +45,7 @@ namespace OpenMM {
  */
 class CudaCalcForcesAndEnergyKernel : public CalcForcesAndEnergyKernel {
 public:
-    CudaCalcForcesAndEnergyKernel(std::string name, const Platform& platform, CudaContext& cu) : CalcForcesAndEnergyKernel(name, platform), cu(cu) {
+    CudaCalcForcesAndEnergyKernel(std::string name, const Platform& platform, CudaContext& cu) : CalcForcesAndEnergyKernel(name, platform), cu(cu), bondedQueueInitialized(false) {
     }
     /**
      * Initialize the kernel.
@@ -78,8 +78,19 @@ public:
      * energy directly, <i>or</i> add it to an internal buffer so that it will be included here.
      */
     double finishComputation(ContextImpl& context, bool includeForce, bool includeEnergy, int groups, bool& valid);
+    bool supportsForceEnergyGraph() const;
+    bool hasValidForceEnergyGraph(int groups) const;
+    bool hasValidForceEnergyGraph(int groups, bool skipMerge) const;
+    bool beginForceEnergyGraphCapture(int groups);
+    bool beginForceEnergyGraphCapture(int groups, bool skipMerge);
+    bool endForceEnergyGraphCapture(double hostEnergy);
+    bool launchForceEnergyGraphAsync(int slot, double& hostEnergyOut);
+    bool finishBarostatForceEnergyAsync(double& initialEnergy, double& finalEnergy, double initialHostEnergy, double finalHostEnergy);
 private:
-   CudaContext& cu;
+    CudaContext& cu;
+    bool bondedQueueInitialized;
+    ComputeQueue bondedQueue;
+    ComputeEvent bondedStartEvent, bondedDoneEvent;
 };
 
 /**

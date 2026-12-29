@@ -68,6 +68,24 @@ KERNEL void generateRandomNumbers(int numValues, GLOBAL float4* RESTRICT random,
     seed[GLOBAL_ID] = state;
 }
 
+#if defined(__CUDACC__) && (defined(USE_MIXED_PRECISION) || defined(USE_DOUBLE_PRECISION))
+inline DEVICE mixed fastRcpM(mixed x) {
+    mixed y = (mixed) __frcp_rn((float) x);
+    return y * fma(-x, y, 2.0);
+}
+inline DEVICE mixed fastRsqrtM(mixed x) {
+    mixed y = (mixed) rsqrtf((float) x);
+    return y * fma(-0.5 * x * y, y, 1.5);
+}
+inline DEVICE mixed fastSqrtM(mixed x) {
+    return (x > 1e-30) ? (x * fastRsqrtM(x)) : SQRT(x);
+}
+#else
+inline DEVICE mixed fastRcpM(mixed x) { return RECIP(x); }
+inline DEVICE mixed fastRsqrtM(mixed x) { return RSQRT(x); }
+inline DEVICE mixed fastSqrtM(mixed x) { return SQRT(x); }
+#endif
+
 /**
  * Load the position of a particle.
  */
@@ -131,6 +149,73 @@ KERNEL void applyShakeToPositions(int numClusters, mixed tol, GLOBAL const real4
             pos3 = loadPos(oldPos, posqCorrection, atoms.w);
             xpj3 = posDelta[atoms.w];
         }
+#if defined(__CUDACC__) && !defined(USE_DOUBLE_PRECISION)
+        if (tol >= (mixed)9.9e-7) {
+            float3 rij1 = make_float3((float)(pos.x - pos1.x), (float)(pos.y - pos1.y), (float)(pos.z - pos1.z));
+            float3 rij2 = (atoms.z != -1) ? make_float3((float)(pos.x - pos2.x), (float)(pos.y - pos2.y), (float)(pos.z - pos2.z)) : make_float3(0.0f, 0.0f, 0.0f);
+            float3 rij3 = (atoms.w != -1) ? make_float3((float)(pos.x - pos3.x), (float)(pos.y - pos3.y), (float)(pos.z - pos3.z)) : make_float3(0.0f, 0.0f, 0.0f);
+            float rij1sq = rij1.x*rij1.x + rij1.y*rij1.y + rij1.z*rij1.z;
+            float rij2sq = rij2.x*rij2.x + rij2.y*rij2.y + rij2.z*rij2.z;
+            float rij3sq = rij3.x*rij3.x + rij3.y*rij3.y + rij3.z*rij3.z;
+            float ld1 = d2 - rij1sq, ld2 = d2 - rij2sq, ld3 = d2 - rij3sq;
+            float d2tol = d2 * (float)tol;
+            float3 xi = make_float3((float)xpi.x, (float)xpi.y, (float)xpi.z);
+            float3 x1 = make_float3((float)xpj1.x, (float)xpj1.y, (float)xpj1.z);
+            float3 x2 = make_float3((float)xpj2.x, (float)xpj2.y, (float)xpj2.z);
+            float3 x3 = make_float3((float)xpj3.x, (float)xpj3.y, (float)xpj3.z);
+            bool converged = false;
+            int iteration = 0;
+            while (iteration < 15 && !converged) {
+                converged = true;
+                float3 rpij = make_float3(xi.x - x1.x, xi.y - x1.y, xi.z - x1.z);
+                float rpsqij = rpij.x*rpij.x + rpij.y*rpij.y + rpij.z*rpij.z;
+                float rrpr = rij1.x*rpij.x + rij1.y*rpij.y + rij1.z*rpij.z;
+                float err = ld1 - 2.0f*rrpr - rpsqij;
+                if (fabsf(err) >= d2tol) {
+                    float acor = err * avgMass * __frcp_rn(rrpr + rij1sq);
+                    float3 dr = make_float3(rij1.x*acor, rij1.y*acor, rij1.z*acor);
+                    xi.x += dr.x*invMassCentral; xi.y += dr.y*invMassCentral; xi.z += dr.z*invMassCentral;
+                    x1.x -= dr.x*invMassPeripheral; x1.y -= dr.y*invMassPeripheral; x1.z -= dr.z*invMassPeripheral;
+                    converged = false;
+                }
+                if (atoms.z != -1) {
+                    rpij = make_float3(xi.x - x2.x, xi.y - x2.y, xi.z - x2.z);
+                    rpsqij = rpij.x*rpij.x + rpij.y*rpij.y + rpij.z*rpij.z;
+                    rrpr = rij2.x*rpij.x + rij2.y*rpij.y + rij2.z*rpij.z;
+                    err = ld2 - 2.0f*rrpr - rpsqij;
+                    if (fabsf(err) >= d2tol) {
+                        float acor = err * avgMass * __frcp_rn(rrpr + rij2sq);
+                        float3 dr = make_float3(rij2.x*acor, rij2.y*acor, rij2.z*acor);
+                        xi.x += dr.x*invMassCentral; xi.y += dr.y*invMassCentral; xi.z += dr.z*invMassCentral;
+                        x2.x -= dr.x*invMassPeripheral; x2.y -= dr.y*invMassPeripheral; x2.z -= dr.z*invMassPeripheral;
+                        converged = false;
+                    }
+                }
+                if (atoms.w != -1) {
+                    rpij = make_float3(xi.x - x3.x, xi.y - x3.y, xi.z - x3.z);
+                    rpsqij = rpij.x*rpij.x + rpij.y*rpij.y + rpij.z*rpij.z;
+                    rrpr = rij3.x*rpij.x + rij3.y*rpij.y + rij3.z*rpij.z;
+                    err = ld3 - 2.0f*rrpr - rpsqij;
+                    if (fabsf(err) >= d2tol) {
+                        float acor = err * avgMass * __frcp_rn(rrpr + rij3sq);
+                        float3 dr = make_float3(rij3.x*acor, rij3.y*acor, rij3.z*acor);
+                        xi.x += dr.x*invMassCentral; xi.y += dr.y*invMassCentral; xi.z += dr.z*invMassCentral;
+                        x3.x -= dr.x*invMassPeripheral; x3.y -= dr.y*invMassPeripheral; x3.z -= dr.z*invMassPeripheral;
+                        converged = false;
+                    }
+                }
+                iteration++;
+            }
+            posDelta[atoms.x] = make_mixed4((mixed)xi.x, (mixed)xi.y, (mixed)xi.z, xpi.w);
+            posDelta[atoms.y] = make_mixed4((mixed)x1.x, (mixed)x1.y, (mixed)x1.z, xpj1.w);
+            if (atoms.z != -1)
+                posDelta[atoms.z] = make_mixed4((mixed)x2.x, (mixed)x2.y, (mixed)x2.z, xpj2.w);
+            if (atoms.w != -1)
+                posDelta[atoms.w] = make_mixed4((mixed)x3.x, (mixed)x3.y, (mixed)x3.z, xpj3.w);
+            index += GLOBAL_SIZE;
+            continue;
+        }
+#endif
 
         // Precompute quantities.
 
@@ -146,6 +231,7 @@ KERNEL void applyShakeToPositions(int numClusters, mixed tol, GLOBAL const real4
 
         // Iterate until convergence.
 
+        mixed d2tol = (mixed) d2 * tol;
         bool converged = false;
         int iteration = 0;
         while (iteration < 15 && !converged) {
@@ -153,9 +239,9 @@ KERNEL void applyShakeToPositions(int numClusters, mixed tol, GLOBAL const real4
             mixed3 rpij = make_mixed3(xpi.x-xpj1.x, xpi.y-xpj1.y, xpi.z-xpj1.z);
             mixed rpsqij = rpij.x*rpij.x + rpij.y*rpij.y + rpij.z*rpij.z;
             mixed rrpr = rij1.x*rpij.x + rij1.y*rpij.y + rij1.z*rpij.z;
-            mixed diff = fabs(ld1-2.0f*rrpr-rpsqij) / (d2*tol);
-            if (diff >= 1.0f) {
-                mixed acor  = (ld1-2.0f*rrpr-rpsqij)*avgMass / (rrpr+rij1sq);
+            mixed err = ld1-2.0*rrpr-rpsqij;
+            if (fabs(err) >= d2tol) {
+                mixed acor = err * avgMass * fastRcpM(rrpr+rij1sq);
                 mixed3 dr = rij1*acor;
                 xpi.x += dr.x*invMassCentral;
                 xpi.y += dr.y*invMassCentral;
@@ -169,9 +255,9 @@ KERNEL void applyShakeToPositions(int numClusters, mixed tol, GLOBAL const real4
                 rpij = make_mixed3(xpi.x-xpj2.x, xpi.y-xpj2.y, xpi.z-xpj2.z);
                 rpsqij = rpij.x*rpij.x + rpij.y*rpij.y + rpij.z*rpij.z;
                 rrpr = rij2.x*rpij.x + rij2.y*rpij.y + rij2.z*rpij.z;
-                diff = fabs(ld2-2.0f*rrpr-rpsqij) / (d2*tol);
-                if (diff >= 1.0f) {
-                    mixed acor  = (ld2 - 2.0f*rrpr - rpsqij)*avgMass / (rrpr + rij2sq);
+                err = ld2-2.0*rrpr-rpsqij;
+                if (fabs(err) >= d2tol) {
+                    mixed acor = err * avgMass * fastRcpM(rrpr + rij2sq);
                     mixed3 dr = rij2*acor;
                     xpi.x += dr.x*invMassCentral;
                     xpi.y += dr.y*invMassCentral;
@@ -186,9 +272,9 @@ KERNEL void applyShakeToPositions(int numClusters, mixed tol, GLOBAL const real4
                 rpij = make_mixed3(xpi.x-xpj3.x, xpi.y-xpj3.y, xpi.z-xpj3.z);
                 rpsqij = rpij.x*rpij.x + rpij.y*rpij.y + rpij.z*rpij.z;
                 rrpr = rij3.x*rpij.x + rij3.y*rpij.y + rij3.z*rpij.z;
-                diff = fabs(ld3 - 2.0f*rrpr - rpsqij) / (d2*tol);
-                if (diff >= 1.0f) {
-                    mixed acor  = (ld3-2.0f*rrpr-rpsqij)*avgMass / (rrpr+rij3sq);
+                err = ld3 - 2.0*rrpr - rpsqij;
+                if (fabs(err) >= d2tol) {
+                    mixed acor = err * avgMass * fastRcpM(rrpr+rij3sq);
                     mixed3 dr = rij3*acor;
                     xpi.x += dr.x*invMassCentral;
                     xpi.y += dr.y*invMassCentral;
@@ -251,6 +337,54 @@ KERNEL void applyShakeToVelocities(int numClusters, mixed tol, GLOBAL const real
             pos3 = loadPos(oldPos, posqCorrection, atoms.w);
             xpj3 = posDelta[atoms.w];
         }
+#if defined(__CUDACC__) && !defined(USE_DOUBLE_PRECISION)
+        if (tol >= (mixed)9.9e-7) {
+            float3 rij1 = make_float3((float)(pos.x - pos1.x), (float)(pos.y - pos1.y), (float)(pos.z - pos1.z));
+            float3 rij2 = (atoms.z != -1) ? make_float3((float)(pos.x - pos2.x), (float)(pos.y - pos2.y), (float)(pos.z - pos2.z)) : make_float3(0.0f, 0.0f, 0.0f);
+            float3 rij3 = (atoms.w != -1) ? make_float3((float)(pos.x - pos3.x), (float)(pos.y - pos3.y), (float)(pos.z - pos3.z)) : make_float3(0.0f, 0.0f, 0.0f);
+            float fac1 = -2.0f * avgMass * __frcp_rn(rij1.x*rij1.x + rij1.y*rij1.y + rij1.z*rij1.z);
+            float fac2 = (atoms.z != -1) ? (-2.0f * avgMass * __frcp_rn(rij2.x*rij2.x + rij2.y*rij2.y + rij2.z*rij2.z)) : 0.0f;
+            float fac3 = (atoms.w != -1) ? (-2.0f * avgMass * __frcp_rn(rij3.x*rij3.x + rij3.y*rij3.y + rij3.z*rij3.z)) : 0.0f;
+            float ftol = (float)tol;
+            float3 vi = make_float3((float)xpi.x, (float)xpi.y, (float)xpi.z);
+            float3 v1 = make_float3((float)xpj1.x, (float)xpj1.y, (float)xpj1.z);
+            float3 v2 = make_float3((float)xpj2.x, (float)xpj2.y, (float)xpj2.z);
+            float3 v3 = make_float3((float)xpj3.x, (float)xpj3.y, (float)xpj3.z);
+            bool converged = false;
+            int iteration = 0;
+            while (iteration < 15 && !converged) {
+                converged = true;
+                float rrpr = (vi.x - v1.x)*rij1.x + (vi.y - v1.y)*rij1.y + (vi.z - v1.z)*rij1.z;
+                float delta = fac1 * rrpr;
+                vi.x += rij1.x*delta*invMassCentral; vi.y += rij1.y*delta*invMassCentral; vi.z += rij1.z*delta*invMassCentral;
+                v1.x -= rij1.x*delta*invMassPeripheral; v1.y -= rij1.y*delta*invMassPeripheral; v1.z -= rij1.z*delta*invMassPeripheral;
+                if (fabsf(delta) > ftol) converged = false;
+                if (atoms.z != -1) {
+                    rrpr = (vi.x - v2.x)*rij2.x + (vi.y - v2.y)*rij2.y + (vi.z - v2.z)*rij2.z;
+                    delta = fac2 * rrpr;
+                    vi.x += rij2.x*delta*invMassCentral; vi.y += rij2.y*delta*invMassCentral; vi.z += rij2.z*delta*invMassCentral;
+                    v2.x -= rij2.x*delta*invMassPeripheral; v2.y -= rij2.y*delta*invMassPeripheral; v2.z -= rij2.z*delta*invMassPeripheral;
+                    if (fabsf(delta) > ftol) converged = false;
+                }
+                if (atoms.w != -1) {
+                    rrpr = (vi.x - v3.x)*rij3.x + (vi.y - v3.y)*rij3.y + (vi.z - v3.z)*rij3.z;
+                    delta = fac3 * rrpr;
+                    vi.x += rij3.x*delta*invMassCentral; vi.y += rij3.y*delta*invMassCentral; vi.z += rij3.z*delta*invMassCentral;
+                    v3.x -= rij3.x*delta*invMassPeripheral; v3.y -= rij3.y*delta*invMassPeripheral; v3.z -= rij3.z*delta*invMassPeripheral;
+                    if (fabsf(delta) > ftol) converged = false;
+                }
+                iteration++;
+            }
+            posDelta[atoms.x] = make_mixed4((mixed)vi.x, (mixed)vi.y, (mixed)vi.z, xpi.w);
+            posDelta[atoms.y] = make_mixed4((mixed)v1.x, (mixed)v1.y, (mixed)v1.z, xpj1.w);
+            if (atoms.z != -1)
+                posDelta[atoms.z] = make_mixed4((mixed)v2.x, (mixed)v2.y, (mixed)v2.z, xpj2.w);
+            if (atoms.w != -1)
+                posDelta[atoms.w] = make_mixed4((mixed)v3.x, (mixed)v3.y, (mixed)v3.z, xpj3.w);
+            index += GLOBAL_SIZE;
+            continue;
+        }
+#endif
 
         // Precompute quantities.
 
@@ -263,13 +397,16 @@ KERNEL void applyShakeToVelocities(int numClusters, mixed tol, GLOBAL const real
 
         // Iterate until convergence.
 
+        mixed fac1 = -2.0 * avgMass * fastRcpM(rij1sq);
+        mixed fac2 = (atoms.z != -1) ? (-2.0 * avgMass * fastRcpM(rij2sq)) : 0;
+        mixed fac3 = (atoms.w != -1) ? (-2.0 * avgMass * fastRcpM(rij3sq)) : 0;
         bool converged = false;
         int iteration = 0;
         while (iteration < 15 && !converged) {
             converged = true;
             mixed3 rpij = make_mixed3(xpi.x-xpj1.x, xpi.y-xpj1.y, xpi.z-xpj1.z);
             mixed rrpr = rpij.x*rij1.x + rpij.y*rij1.y + rpij.z*rij1.z;
-            mixed delta = -2.0f*avgMass*rrpr/rij1sq;
+            mixed delta = fac1*rrpr;
             mixed3 dr = rij1*delta;
             xpi.x += dr.x*invMassCentral;
             xpi.y += dr.y*invMassCentral;
@@ -282,7 +419,7 @@ KERNEL void applyShakeToVelocities(int numClusters, mixed tol, GLOBAL const real
             if (atoms.z != -1) {
                 rpij = make_mixed3(xpi.x-xpj2.x, xpi.y-xpj2.y, xpi.z-xpj2.z);
                 rrpr = rpij.x*rij2.x + rpij.y*rij2.y + rpij.z*rij2.z;
-                delta = -2.0f*avgMass*rrpr/rij2sq;
+                delta = fac2*rrpr;
                 dr = rij2*delta;
                 xpi.x += dr.x*invMassCentral;
                 xpi.y += dr.y*invMassCentral;
@@ -296,7 +433,7 @@ KERNEL void applyShakeToVelocities(int numClusters, mixed tol, GLOBAL const real
             if (atoms.w != -1) {
                 rpij = make_mixed3(xpi.x-xpj3.x, xpi.y-xpj3.y, xpi.z-xpj3.z);
                 rrpr = rpij.x*rij3.x + rpij.y*rij3.y + rpij.z*rij3.z;
-                delta = -2.0f*avgMass*rrpr/rij3sq;
+                delta = fac3*rrpr;
                 dr = rij3*delta;
                 xpi.x += dr.x*invMassCentral;
                 xpi.y += dr.y*invMassCentral;
@@ -347,9 +484,87 @@ KERNEL void applySettleToPositions(int numClusters, mixed tol, GLOBAL const real
         mixed4 xp1 = posDelta[atoms.y];
         mixed4 apos2 = loadPos(oldPos, posqCorrection, atoms.z);
         mixed4 xp2 = posDelta[atoms.z];
-        mixed m0 = 1/velm[atoms.x].w;
-        mixed m1 = 1/velm[atoms.y].w;
-        mixed m2 = 1/velm[atoms.z].w;
+#if defined(__CUDACC__) && !defined(USE_DOUBLE_PRECISION)
+        if (tol >= (mixed)9.9e-7) {
+            float m0 = __frcp_rn((float)velm[atoms.x].w);
+            float m1 = __frcp_rn((float)velm[atoms.y].w);
+            float m2 = __frcp_rn((float)velm[atoms.z].w);
+            float xb0 = (float)(apos1.x - apos0.x), yb0 = (float)(apos1.y - apos0.y), zb0 = (float)(apos1.z - apos0.z);
+            float xc0 = (float)(apos2.x - apos0.x), yc0 = (float)(apos2.y - apos0.y), zc0 = (float)(apos2.z - apos0.z);
+            float x0 = (float)xp0.x, y0 = (float)xp0.y, z0 = (float)xp0.z;
+            float x1 = (float)xp1.x, y1 = (float)xp1.y, z1 = (float)xp1.z;
+            float x2 = (float)xp2.x, y2 = (float)xp2.y, z2 = (float)xp2.z;
+            float invTotalMass = __frcp_rn(m0 + m1 + m2);
+            float xcom = (x0*m0 + (xb0 + x1)*m1 + (xc0 + x2)*m2) * invTotalMass;
+            float ycom = (y0*m0 + (yb0 + y1)*m1 + (yc0 + y2)*m2) * invTotalMass;
+            float zcom = (z0*m0 + (zb0 + z1)*m1 + (zc0 + z2)*m2) * invTotalMass;
+            float xa1 = x0 - xcom, ya1 = y0 - ycom, za1 = z0 - zcom;
+            float xb1 = xb0 + x1 - xcom, yb1 = yb0 + y1 - ycom, zb1 = zb0 + z1 - zcom;
+            float xc1 = xc0 + x2 - xcom, yc1 = yc0 + y2 - ycom, zc1 = zc0 + z2 - zcom;
+            float xaksZd = yb0*zc0 - zb0*yc0, yaksZd = zb0*xc0 - xb0*zc0, zaksZd = xb0*yc0 - yb0*xc0;
+            float xaksXd = ya1*zaksZd - za1*yaksZd, yaksXd = za1*xaksZd - xa1*zaksZd, zaksXd = xa1*yaksZd - ya1*xaksZd;
+            float xaksYd = yaksZd*zaksXd - zaksZd*yaksXd, yaksYd = zaksZd*xaksXd - xaksZd*zaksXd, zaksYd = xaksZd*yaksXd - yaksZd*xaksXd;
+            float invAxlng = rsqrtf(xaksXd*xaksXd + yaksXd*yaksXd + zaksXd*zaksXd);
+            float invAylng = rsqrtf(xaksYd*xaksYd + yaksYd*yaksYd + zaksYd*zaksYd);
+            float invAzlng = rsqrtf(xaksZd*xaksZd + yaksZd*yaksZd + zaksZd*zaksZd);
+            float trns11 = xaksXd*invAxlng, trns21 = yaksXd*invAxlng, trns31 = zaksXd*invAxlng;
+            float trns12 = xaksYd*invAylng, trns22 = yaksYd*invAylng, trns32 = zaksYd*invAylng;
+            float trns13 = xaksZd*invAzlng, trns23 = yaksZd*invAzlng, trns33 = zaksZd*invAzlng;
+            float xb0d = trns11*xb0 + trns21*yb0 + trns31*zb0;
+            float yb0d = trns12*xb0 + trns22*yb0 + trns32*zb0;
+            float xc0d = trns11*xc0 + trns21*yc0 + trns31*zc0;
+            float yc0d = trns12*xc0 + trns22*yc0 + trns32*zc0;
+            float za1d = trns13*xa1 + trns23*ya1 + trns33*za1;
+            float xb1d = trns11*xb1 + trns21*yb1 + trns31*zb1;
+            float yb1d = trns12*xb1 + trns22*yb1 + trns32*zb1;
+            float zb1d = trns13*xb1 + trns23*yb1 + trns33*zb1;
+            float xc1d = trns11*xc1 + trns21*yc1 + trns31*zc1;
+            float yc1d = trns12*xc1 + trns22*yc1 + trns32*zc1;
+            float zc1d = trns13*xc1 + trns23*yc1 + trns33*zc1;
+            float rc = 0.5f * params.y;
+            float rb = sqrtf(params.x*params.x - rc*rc);
+            float ra = rb * (m1 + m2) * invTotalMass;
+            rb -= ra;
+            float sinphi = za1d * __frcp_rn(ra);
+            float cosphi = sqrtf(1.0f - sinphi*sinphi);
+            float sinpsi = (zb1d - zc1d) * __frcp_rn(2.0f * rc * cosphi);
+            float cospsi = sqrtf(1.0f - sinpsi*sinpsi);
+            float ya2d = ra * cosphi;
+            float xb2d = -rc * cospsi;
+            float yb2d = -rb * cosphi - rc * sinpsi * sinphi;
+            float yc2d = -rb * cosphi + rc * sinpsi * sinphi;
+            float xb2d2 = xb2d * xb2d;
+            float hh2 = 4.0f*xb2d2 + (yb2d - yc2d)*(yb2d - yc2d) + (zb1d - zc1d)*(zb1d - zc1d);
+            float deltx = 2.0f*xb2d + sqrtf(4.0f*xb2d2 - hh2 + params.y*params.y);
+            xb2d -= deltx * 0.5f;
+            float alpha = xb2d*(xb0d - xc0d) + yb0d*yb2d + yc0d*yc2d;
+            float beta = xb2d*(yc0d - yb0d) + xb0d*yb2d + xc0d*yc2d;
+            float gamma = xb0d*yb1d - xb1d*yb0d + xc0d*yc1d - xc1d*yc0d;
+            float al2be2 = alpha*alpha + beta*beta;
+            float sintheta = (alpha*gamma - beta*sqrtf(al2be2 - gamma*gamma)) * __frcp_rn(al2be2);
+            float costheta = sqrtf(1.0f - sintheta*sintheta);
+            float xa3d = -ya2d*sintheta, ya3d = ya2d*costheta, za3d = za1d;
+            float xb3d = xb2d*costheta - yb2d*sintheta, yb3d = xb2d*sintheta + yb2d*costheta, zb3d = zb1d;
+            float xc3d = -xb2d*costheta - yc2d*sintheta, yc3d = -xb2d*sintheta + yc2d*costheta, zc3d = zc1d;
+            xp0.x = (mixed)(xcom + trns11*xa3d + trns12*ya3d + trns13*za3d);
+            xp0.y = (mixed)(ycom + trns21*xa3d + trns22*ya3d + trns23*za3d);
+            xp0.z = (mixed)(zcom + trns31*xa3d + trns32*ya3d + trns33*za3d);
+            xp1.x = (mixed)(xcom + trns11*xb3d + trns12*yb3d + trns13*zb3d - xb0);
+            xp1.y = (mixed)(ycom + trns21*xb3d + trns22*yb3d + trns23*zb3d - yb0);
+            xp1.z = (mixed)(zcom + trns31*xb3d + trns32*yb3d + trns33*zb3d - zb0);
+            xp2.x = (mixed)(xcom + trns11*xc3d + trns12*yc3d + trns13*zc3d - xc0);
+            xp2.y = (mixed)(ycom + trns21*xc3d + trns22*yc3d + trns23*zc3d - yc0);
+            xp2.z = (mixed)(zcom + trns31*xc3d + trns32*yc3d + trns33*zc3d - zc0);
+            posDelta[atoms.x] = xp0;
+            posDelta[atoms.y] = xp1;
+            posDelta[atoms.z] = xp2;
+            index += GLOBAL_SIZE;
+            continue;
+        }
+#endif
+        mixed m0 = fastRcpM(velm[atoms.x].w);
+        mixed m1 = fastRcpM(velm[atoms.y].w);
+        mixed m2 = fastRcpM(velm[atoms.z].w);
 
         // Apply the SETTLE algorithm.
 
@@ -360,7 +575,7 @@ KERNEL void applySettleToPositions(int numClusters, mixed tol, GLOBAL const real
         mixed yc0 = apos2.y-apos0.y;
         mixed zc0 = apos2.z-apos0.z;
 
-        mixed invTotalMass = 1/(m0+m1+m2);
+        mixed invTotalMass = fastRcpM(m0+m1+m2);
         mixed xcom = (xp0.x*m0 + (xb0+xp1.x)*m1 + (xc0+xp2.x)*m2) * invTotalMass;
         mixed ycom = (xp0.y*m0 + (yb0+xp1.y)*m1 + (yc0+xp2.y)*m2) * invTotalMass;
         mixed zcom = (xp0.z*m0 + (zb0+xp1.z)*m1 + (zc0+xp2.z)*m2) * invTotalMass;
@@ -385,18 +600,18 @@ KERNEL void applySettleToPositions(int numClusters, mixed tol, GLOBAL const real
         mixed yaksYd = zaksZd*xaksXd - xaksZd*zaksXd;
         mixed zaksYd = xaksZd*yaksXd - yaksZd*xaksXd;
 
-        mixed axlng = sqrt(xaksXd*xaksXd + yaksXd*yaksXd + zaksXd*zaksXd);
-        mixed aylng = sqrt(xaksYd*xaksYd + yaksYd*yaksYd + zaksYd*zaksYd);
-        mixed azlng = sqrt(xaksZd*xaksZd + yaksZd*yaksZd + zaksZd*zaksZd);
-        mixed trns11 = xaksXd / axlng;
-        mixed trns21 = yaksXd / axlng;
-        mixed trns31 = zaksXd / axlng;
-        mixed trns12 = xaksYd / aylng;
-        mixed trns22 = yaksYd / aylng;
-        mixed trns32 = zaksYd / aylng;
-        mixed trns13 = xaksZd / azlng;
-        mixed trns23 = yaksZd / azlng;
-        mixed trns33 = zaksZd / azlng;
+        mixed invAxlng = fastRsqrtM(xaksXd*xaksXd + yaksXd*yaksXd + zaksXd*zaksXd);
+        mixed invAylng = fastRsqrtM(xaksYd*xaksYd + yaksYd*yaksYd + zaksYd*zaksYd);
+        mixed invAzlng = fastRsqrtM(xaksZd*xaksZd + yaksZd*yaksZd + zaksZd*zaksZd);
+        mixed trns11 = xaksXd * invAxlng;
+        mixed trns21 = yaksXd * invAxlng;
+        mixed trns31 = zaksXd * invAxlng;
+        mixed trns12 = xaksYd * invAylng;
+        mixed trns22 = yaksYd * invAylng;
+        mixed trns32 = zaksYd * invAylng;
+        mixed trns13 = xaksZd * invAzlng;
+        mixed trns23 = yaksZd * invAzlng;
+        mixed trns33 = zaksZd * invAzlng;
 
         mixed xb0d = trns11*xb0 + trns21*yb0 + trns31*zb0;
         mixed yb0d = trns12*xb0 + trns22*yb0 + trns32*zb0;
@@ -413,13 +628,13 @@ KERNEL void applySettleToPositions(int numClusters, mixed tol, GLOBAL const real
         //                                        --- Step2  A2' ---
 
         float rc = 0.5f*params.y;
-        mixed rb = sqrt(params.x*params.x-rc*rc);
+        mixed rb = fastSqrtM(params.x*params.x-rc*rc);
         mixed ra = rb*(m1+m2)*invTotalMass;
         rb -= ra;
-        mixed sinphi = za1d/ra;
-        mixed cosphi = sqrt(1-sinphi*sinphi);
-        mixed sinpsi = (zb1d-zc1d) / (2*rc*cosphi);
-        mixed cospsi = sqrt(1-sinpsi*sinpsi);
+        mixed sinphi = za1d*fastRcpM(ra);
+        mixed cosphi = fastSqrtM(1-sinphi*sinphi);
+        mixed sinpsi = (zb1d-zc1d) * fastRcpM(2*rc*cosphi);
+        mixed cospsi = fastSqrtM(1-sinpsi*sinpsi);
 
         mixed ya2d =   ra*cosphi;
         mixed xb2d = - rc*cospsi;
@@ -427,7 +642,7 @@ KERNEL void applySettleToPositions(int numClusters, mixed tol, GLOBAL const real
         mixed yc2d = - rb*cosphi + rc*sinpsi*sinphi;
         mixed xb2d2 = xb2d*xb2d;
         mixed hh2 = 4.0f*xb2d2 + (yb2d-yc2d)*(yb2d-yc2d) + (zb1d-zc1d)*(zb1d-zc1d);
-        mixed deltx = 2.0f*xb2d + sqrt(4.0f*xb2d2 - hh2 + params.y*params.y);
+        mixed deltx = 2.0f*xb2d + fastSqrtM(4.0f*xb2d2 - hh2 + params.y*params.y);
         xb2d -= deltx*0.5f;
 
         //                                        --- Step3  al,be,ga ---
@@ -437,11 +652,11 @@ KERNEL void applySettleToPositions(int numClusters, mixed tol, GLOBAL const real
         mixed gamma = xb0d*yb1d - xb1d*yb0d + xc0d*yc1d - xc1d*yc0d;
 
         mixed al2be2 = alpha*alpha + beta*beta;
-        mixed sintheta = (alpha*gamma - beta*sqrt(al2be2 - gamma*gamma)) / al2be2;
+        mixed sintheta = (alpha*gamma - beta*fastSqrtM(al2be2 - gamma*gamma)) * fastRcpM(al2be2);
 
         //                                        --- Step4  A3' ---
 
-        mixed costheta = sqrt(1-sintheta*sintheta);
+        mixed costheta = fastSqrtM(1-sintheta*sintheta);
         mixed xa3d = - ya2d*sintheta;
         mixed ya3d =   ya2d*costheta;
         mixed za3d = za1d;
@@ -506,19 +721,61 @@ KERNEL void applySettleToVelocities(int numClusters, mixed tol, GLOBAL const rea
         mixed4 v0 = velm[atoms.x];
         mixed4 v1 = velm[atoms.y];
         mixed4 v2 = velm[atoms.z];
+#if defined(__CUDACC__) && !defined(USE_DOUBLE_PRECISION)
+        if (tol >= (mixed)9.9e-7) {
+            float invM0 = (float)v0.w, invM1 = (float)v1.w, invM2 = (float)v2.w;
+            float mA = __frcp_rn(invM0), mB = __frcp_rn(invM1), mC = __frcp_rn(invM2);
+            float3 eAB = make_float3((float)(apos1.x - apos0.x), (float)(apos1.y - apos0.y), (float)(apos1.z - apos0.z));
+            float3 eBC = make_float3((float)(apos2.x - apos1.x), (float)(apos2.y - apos1.y), (float)(apos2.z - apos1.z));
+            float3 eCA = make_float3((float)(apos0.x - apos2.x), (float)(apos0.y - apos2.y), (float)(apos0.z - apos2.z));
+            eAB *= rsqrtf(eAB.x*eAB.x + eAB.y*eAB.y + eAB.z*eAB.z);
+            eBC *= rsqrtf(eBC.x*eBC.x + eBC.y*eBC.y + eBC.z*eBC.z);
+            eCA *= rsqrtf(eCA.x*eCA.x + eCA.y*eCA.y + eCA.z*eCA.z);
+            float v0x = (float)v0.x, v0y = (float)v0.y, v0z = (float)v0.z;
+            float v1x = (float)v1.x, v1y = (float)v1.y, v1z = (float)v1.z;
+            float v2x = (float)v2.x, v2y = (float)v2.y, v2z = (float)v2.z;
+            float vAB = (v1x - v0x)*eAB.x + (v1y - v0y)*eAB.y + (v1z - v0z)*eAB.z;
+            float vBC = (v2x - v1x)*eBC.x + (v2y - v1y)*eBC.y + (v2z - v1z)*eBC.z;
+            float vCA = (v0x - v2x)*eCA.x + (v0y - v2y)*eCA.y + (v0z - v2z)*eCA.z;
+            float cA = -(eAB.x*eCA.x + eAB.y*eCA.y + eAB.z*eCA.z);
+            float cB = -(eAB.x*eBC.x + eAB.y*eBC.y + eAB.z*eBC.z);
+            float cC = -(eBC.x*eCA.x + eBC.y*eCA.y + eBC.z*eCA.z);
+            float s2A = 1.0f - cA*cA, s2B = 1.0f - cB*cB, s2C = 1.0f - cC*cC;
+            float mABCinv = __frcp_rn(mA * mB * mC);
+            float denom = (((s2A*mB + s2B*mA)*mC + (s2A*mB*mB + 2.0f*(cA*cB*cC + 1.0f)*mA*mB + s2B*mA*mA))*mC + s2C*mA*mB*(mA + mB))*mABCinv;
+            float invDenom = __frcp_rn(denom);
+            float mSum = mA + mB + mC;
+            float tab = ((cB*cC*mA - cA*mB - cA*mC)*vCA + (cA*cC*mB - cB*mC - cB*mA)*vBC + (s2C*mA*mA*mB*mB*mABCinv + mSum)*vAB)*invDenom;
+            float tbc = ((cA*cB*mC - cC*mB - cC*mA)*vCA + (s2A*mB*mB*mC*mC*mABCinv + mSum)*vBC + (cA*cC*mB - cB*mA - cB*mC)*vAB)*invDenom;
+            float tca = ((s2B*mA*mA*mC*mC*mABCinv + mSum)*vCA + (cA*cB*mC - cC*mB - cC*mA)*vBC + (cB*cC*mA - cA*mB - cA*mC)*vAB)*invDenom;
+            v0.x = (mixed)(v0x + (tab*eAB.x - tca*eCA.x)*invM0);
+            v0.y = (mixed)(v0y + (tab*eAB.y - tca*eCA.y)*invM0);
+            v0.z = (mixed)(v0z + (tab*eAB.z - tca*eCA.z)*invM0);
+            v1.x = (mixed)(v1x + (tbc*eBC.x - tab*eAB.x)*invM1);
+            v1.y = (mixed)(v1y + (tbc*eBC.y - tab*eAB.y)*invM1);
+            v1.z = (mixed)(v1z + (tbc*eBC.z - tab*eAB.z)*invM1);
+            v2.x = (mixed)(v2x + (tca*eCA.x - tbc*eBC.x)*invM2);
+            v2.y = (mixed)(v2y + (tca*eCA.y - tbc*eBC.y)*invM2);
+            v2.z = (mixed)(v2z + (tca*eCA.z - tbc*eBC.z)*invM2);
+            velm[atoms.x] = v0;
+            velm[atoms.y] = v1;
+            velm[atoms.z] = v2;
+            continue;
+        }
+#endif
         
         // Compute intermediate quantities: the atom masses, the bond directions, the relative velocities,
         // and the angle cosines and sines.
         
-        mixed mA = 1/v0.w;
-        mixed mB = 1/v1.w;
-        mixed mC = 1/v2.w;
+        mixed mA = fastRcpM(v0.w);
+        mixed mB = fastRcpM(v1.w);
+        mixed mC = fastRcpM(v2.w);
         mixed3 eAB = make_mixed3(apos1.x-apos0.x, apos1.y-apos0.y, apos1.z-apos0.z);
         mixed3 eBC = make_mixed3(apos2.x-apos1.x, apos2.y-apos1.y, apos2.z-apos1.z);
         mixed3 eCA = make_mixed3(apos0.x-apos2.x, apos0.y-apos2.y, apos0.z-apos2.z);
-        eAB *= RSQRT(eAB.x*eAB.x + eAB.y*eAB.y + eAB.z*eAB.z);
-        eBC *= RSQRT(eBC.x*eBC.x + eBC.y*eBC.y + eBC.z*eBC.z);
-        eCA *= RSQRT(eCA.x*eCA.x + eCA.y*eCA.y + eCA.z*eCA.z);
+        eAB *= fastRsqrtM(eAB.x*eAB.x + eAB.y*eAB.y + eAB.z*eAB.z);
+        eBC *= fastRsqrtM(eBC.x*eBC.x + eBC.y*eBC.y + eBC.z*eBC.z);
+        eCA *= fastRsqrtM(eCA.x*eCA.x + eCA.y*eCA.y + eCA.z*eCA.z);
         mixed vAB = (v1.x-v0.x)*eAB.x + (v1.y-v0.y)*eAB.y + (v1.z-v0.z)*eAB.z;
         mixed vBC = (v2.x-v1.x)*eBC.x + (v2.y-v1.y)*eBC.y + (v2.z-v1.z)*eBC.z;
         mixed vCA = (v0.x-v2.x)*eCA.x + (v0.y-v2.y)*eCA.y + (v0.z-v2.z)*eCA.z;
@@ -533,11 +790,13 @@ KERNEL void applySettleToVelocities(int numClusters, mixed tol, GLOBAL const rea
         // in going from equations B1 to B2, they make the assumption that mB=mC (but don't bother to mention they're
         // making that assumption).  We allow all three atoms to have different masses.
         
-        mixed mABCinv = 1/(mA*mB*mC);
+        mixed mABCinv = fastRcpM(mA*mB*mC);
         mixed denom = (((s2A*mB+s2B*mA)*mC+(s2A*mB*mB+2*(cA*cB*cC+1)*mA*mB+s2B*mA*mA))*mC+s2C*mA*mB*(mA+mB))*mABCinv;
-        mixed tab = ((cB*cC*mA-cA*mB-cA*mC)*vCA + (cA*cC*mB-cB*mC-cB*mA)*vBC + (s2C*mA*mA*mB*mB*mABCinv+(mA+mB+mC))*vAB)/denom;
-        mixed tbc = ((cA*cB*mC-cC*mB-cC*mA)*vCA + (s2A*mB*mB*mC*mC*mABCinv+(mA+mB+mC))*vBC + (cA*cC*mB-cB*mA-cB*mC)*vAB)/denom;
-        mixed tca = ((s2B*mA*mA*mC*mC*mABCinv+(mA+mB+mC))*vCA + (cA*cB*mC-cC*mB-cC*mA)*vBC + (cB*cC*mA-cA*mB-cA*mC)*vAB)/denom;
+        mixed invDenom = fastRcpM(denom);
+        mixed mSum = mA+mB+mC;
+        mixed tab = ((cB*cC*mA-cA*mB-cA*mC)*vCA + (cA*cC*mB-cB*mC-cB*mA)*vBC + (s2C*mA*mA*mB*mB*mABCinv+mSum)*vAB)*invDenom;
+        mixed tbc = ((cA*cB*mC-cC*mB-cC*mA)*vCA + (s2A*mB*mB*mC*mC*mABCinv+mSum)*vBC + (cA*cC*mB-cB*mA-cB*mC)*vAB)*invDenom;
+        mixed tca = ((s2B*mA*mA*mC*mC*mABCinv+mSum)*vCA + (cA*cB*mC-cC*mB-cC*mA)*vBC + (cB*cC*mA-cA*mB-cA*mC)*vAB)*invDenom;
         v0.x += (tab*eAB.x - tca*eCA.x)*v0.w;
         v0.y += (tab*eAB.y - tca*eCA.y)*v0.w;
         v0.z += (tab*eAB.z - tca*eCA.z)*v0.w;
@@ -770,6 +1029,116 @@ KERNEL void runCCMA(int constrainVelocities, GLOBAL const int* RESTRICT atoms, G
         , GLOBAL const real4* RESTRICT posqCorrection
 #endif
         ) {
+#if defined(__CUDACC__) && NUM_CCMA_CONSTRAINTS > 0 && NUM_CCMA_CONSTRAINTS <= 32 && NUM_CCMA_ATOMS > 0 && NUM_CCMA_ATOMS <= 64
+#ifndef USE_MIXED_PRECISION
+    GLOBAL const real4* posqCorrection = 0;
+#endif
+    const int lane = LOCAL_ID;
+    if (lane >= 32)
+        return;
+    LOCAL int sAtomIdx[NUM_CCMA_ATOMS];
+    LOCAL mixed4 sPos[NUM_CCMA_ATOMS];
+    LOCAL mixed sInvMass[NUM_CCMA_ATOMS];
+    LOCAL mixed4 sDir[NUM_CCMA_CONSTRAINTS];
+    LOCAL mixed sRedMass[NUM_CCMA_CONSTRAINTS];
+    LOCAL int2 sCAtomLocal[NUM_CCMA_CONSTRAINTS];
+    LOCAL mixed sDelta1[NUM_CCMA_CONSTRAINTS];
+    LOCAL mixed sDelta2[NUM_CCMA_CONSTRAINTS];
+    GLOBAL mixed4* posArr = (constrainVelocities ? velm : posDelta);
+    for (int i = lane; i < NUM_CCMA_ATOMS; i += 32) {
+        int idx = atoms[i];
+        sAtomIdx[i] = idx;
+        sPos[i] = posArr[idx];
+        sInvMass[i] = velm[idx].w;
+    }
+    __syncwarp();
+    if (lane < NUM_CCMA_CONSTRAINTS) {
+        int2 ca = constraintAtoms[lane];
+        mixed4 dir = constraintDistance[lane];
+        mixed4 oldPos1 = loadPos(atomPositions, posqCorrection, ca.x);
+        mixed4 oldPos2 = loadPos(atomPositions, posqCorrection, ca.y);
+        dir.x = oldPos1.x - oldPos2.x;
+        dir.y = oldPos1.y - oldPos2.y;
+        dir.z = oldPos1.z - oldPos2.z;
+        sDir[lane] = dir;
+        sRedMass[lane] = reducedMass[lane];
+        int lx = 0, ly = 0;
+        for (int i = 0; i < NUM_CCMA_ATOMS; i++) {
+            int idx = sAtomIdx[i];
+            if (idx == ca.x) lx = i;
+            if (idx == ca.y) ly = i;
+        }
+        sCAtomLocal[lane] = make_int2(lx, ly);
+    }
+    __syncwarp();
+    mixed lowerTol = 1 - 2*tol + tol*tol;
+    mixed upperTol = 1 + 2*tol + tol*tol;
+    for (int iteration = 0; iteration < 150; iteration++) {
+        bool threadConverged = true;
+        if (lane < NUM_CCMA_CONSTRAINTS) {
+            int2 cl = sCAtomLocal[lane];
+            mixed4 dir = sDir[lane];
+            mixed4 rp_ij = sPos[cl.x] - sPos[cl.y];
+            if (constrainVelocities) {
+                mixed rrpr = rp_ij.x*dir.x + rp_ij.y*dir.y + rp_ij.z*dir.z;
+                mixed d_ij2 = dir.x*dir.x + dir.y*dir.y + dir.z*dir.z;
+                mixed d1 = -2*sRedMass[lane]*rrpr/d_ij2;
+                sDelta1[lane] = d1;
+                threadConverged = (fabs(d1) <= tol);
+            }
+            else {
+                rp_ij.x += dir.x;
+                rp_ij.y += dir.y;
+                rp_ij.z += dir.z;
+                mixed rrpr = rp_ij.x*dir.x + rp_ij.y*dir.y + rp_ij.z*dir.z;
+                mixed d_ij2 = dir.x*dir.x + dir.y*dir.y + dir.z*dir.z;
+                mixed rp2 = rp_ij.x*rp_ij.x + rp_ij.y*rp_ij.y + rp_ij.z*rp_ij.z;
+                mixed dist2 = dir.w*dir.w;
+                mixed diff = dist2 - rp2;
+                sDelta1[lane] = (rrpr > d_ij2*(mixed)1e-6f ? sRedMass[lane]*diff/rrpr : (mixed)0.0f);
+                threadConverged = (rp2 > lowerTol*dist2 && rp2 < upperTol*dist2);
+            }
+        }
+        bool allConv = (__all_sync(0xffffffff, threadConverged) != 0);
+        if (lane < NUM_CCMA_CONSTRAINTS) {
+            mixed sum = 0;
+            for (int k = 0; ; k++) {
+                int el = lane + k*NUM_CCMA_CONSTRAINTS;
+                int col = constraintMatrixColumn[el];
+                if (col >= NUM_CCMA_CONSTRAINTS)
+                    break;
+                sum += sDelta1[col]*constraintMatrixValue[el];
+            }
+            sDelta2[lane] = sum;
+        }
+        __syncwarp();
+        mixed damping = (iteration < 2 ? (mixed)0.5f : (mixed)1.0f);
+        for (int i = lane; i < NUM_CCMA_ATOMS; i += 32) {
+            int idx = sAtomIdx[i];
+            mixed4 ap = sPos[i];
+            mixed invM = sInvMass[i];
+            int num = numAtomConstraints[idx];
+            for (int k = 0; k < num; k++) {
+                int c = atomConstraints[idx + k*NUM_ATOMS];
+                bool fwd = (c > 0);
+                c = (fwd ? c - 1 : -c - 1);
+                mixed cf = damping * invM * sDelta2[c];
+                cf = (fwd ? cf : -cf);
+                mixed4 d = sDir[c];
+                ap.x += cf*d.x;
+                ap.y += cf*d.y;
+                ap.z += cf*d.z;
+            }
+            sPos[i] = ap;
+        }
+        __syncwarp();
+        if (allConv)
+            break;
+    }
+    for (int i = lane; i < NUM_CCMA_ATOMS; i += 32)
+        posArr[sAtomIdx[i]] = sPos[i];
+    return;
+#else
     LOCAL int groupConverged;
 #ifdef USE_MIXED_PRECISION
     computeCCMAConstraintDirections(constraintAtoms, constraintDistance, atomPositions, posqCorrection);
@@ -797,6 +1166,7 @@ KERNEL void runCCMA(int constrainVelocities, GLOBAL const int* RESTRICT atoms, G
         if (groupConverged)
             return;
     }
+#endif
 }
 
 /**
@@ -1141,7 +1511,7 @@ KERNEL void timeShiftVelocities(GLOBAL mixed4* RESTRICT velm, GLOBAL const mm_lo
 KERNEL void computeKineticEnergy(GLOBAL mixed4* RESTRICT velm, GLOBAL mixed* result) {
     LOCAL mixed tempBuffer[KE_WORK_GROUP_SIZE];
     mixed sum = 0;
-    for (unsigned int index = LOCAL_ID; index < NUM_ATOMS; index += LOCAL_SIZE) {
+    for (unsigned int index = GLOBAL_ID; index < NUM_ATOMS; index += GLOBAL_SIZE) {
         mixed4 v = velm[index];
         if (v.w != 0)
             sum += (v.x*v.x+v.y*v.y+v.z*v.z)/v.w;
@@ -1153,5 +1523,5 @@ KERNEL void computeKineticEnergy(GLOBAL mixed4* RESTRICT velm, GLOBAL mixed* res
             tempBuffer[LOCAL_ID] += tempBuffer[LOCAL_ID+i];
     }
     if (LOCAL_ID == 0)
-        *result = 0.5f*tempBuffer[0];
+        result[GROUP_ID] = 0.5f*tempBuffer[0];
 }

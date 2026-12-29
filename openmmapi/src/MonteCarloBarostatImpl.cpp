@@ -31,6 +31,7 @@
 #include "openmm/internal/ContextImpl.h"
 #include "openmm/internal/OSRngSeed.h"
 #include "openmm/Context.h"
+#include "openmm/LangevinMiddleIntegrator.h"
 #include "openmm/kernels.h"
 #include "openmm/OpenMMException.h"
 #include "SimTKOpenMMUtilities.h"
@@ -63,26 +64,56 @@ void MonteCarloBarostatImpl::updateContextState(ContextImpl& context, bool& forc
         return;
     step = 0;
 
-    // Compute the current potential energy.
+    // Compute the current potential energy (and forces on CUDA so the upcoming integration step can reuse them).
 
     int groups = context.getIntegrator().getIntegrationForceGroups();
-    double initialEnergy = context.getOwner().getState(State::Energy, false, groups).getPotentialEnergy();
-
-    // Modify the periodic box size.
-
+    bool isCuda = (context.getPlatform().getName() == "CUDA");
+    if (isCuda && dynamic_cast<const LangevinMiddleIntegrator*>(&context.getIntegrator()) != NULL) {
+        double pressure = context.getParameter(MonteCarloBarostat::Pressure())*(AVOGADRO*1e-25);
+        double kT = BOLTZ*context.getParameter(MonteCarloBarostat::Temperature());
+        double u1 = SimTKOpenMMUtilities::getUniformlyDistributedRandomNumber();
+        double u2 = SimTKOpenMMUtilities::getUniformlyDistributedRandomNumber();
+        if (kernel.getAs<ApplyMonteCarloBarostatKernel>().tryAsyncStep(
+                context, groups, pressure, kT, (int) context.getMolecules().size(),
+                u1, u2, volumeScale, numAttempted, numAccepted)) {
+            context.setBarostatForcesValid(groups);
+            forcesInvalid = true;
+            return;
+        }
+    }
     Vec3 box[3];
     context.getPeriodicBoxVectors(box[0], box[1], box[2]);
     double volume = box[0][0]*box[1][1]*box[2][2];
     double deltaVolume = volumeScale*2*(SimTKOpenMMUtilities::getUniformlyDistributedRandomNumber()-0.5);
     double newVolume = volume+deltaVolume;
     double lengthScale = pow(newVolume/volume, 1.0/3.0);
-    kernel.getAs<ApplyMonteCarloBarostatKernel>().saveCoordinates(context);
-    context.getOwner().setPeriodicBoxVectors(box[0]*lengthScale, box[1]*lengthScale, box[2]*lengthScale);
-    kernel.getAs<ApplyMonteCarloBarostatKernel>().scaleCoordinates(context, lengthScale, lengthScale, lengthScale);
 
-    // Compute the energy of the modified system.
-    
-    double finalEnergy = context.getOwner().getState(State::Energy, false, groups).getPotentialEnergy();
+    double initialEnergy = 0.0;
+    double finalEnergy = 0.0;
+    bool usedAsyncGraph = false;
+    if (isCuda) {
+        double hostE0 = 0.0, hostE1 = 0.0;
+        if (context.launchBarostatForceEnergyAsync(groups, 0, hostE0)) {
+            kernel.getAs<ApplyMonteCarloBarostatKernel>().saveCoordinates(context);
+            context.getOwner().setPeriodicBoxVectors(box[0]*lengthScale, box[1]*lengthScale, box[2]*lengthScale);
+            kernel.getAs<ApplyMonteCarloBarostatKernel>().scaleCoordinates(context, lengthScale, lengthScale, lengthScale);
+            if (context.launchBarostatForceEnergyAsync(groups, 1, hostE1) &&
+                context.finishBarostatForceEnergyAsync(initialEnergy, finalEnergy, hostE0, hostE1)) {
+                usedAsyncGraph = true;
+            }
+            else {
+                context.getOwner().setPeriodicBoxVectors(box[0], box[1], box[2]);
+                kernel.getAs<ApplyMonteCarloBarostatKernel>().restoreCoordinates(context);
+            }
+        }
+    }
+    if (!usedAsyncGraph) {
+        initialEnergy = context.calcForcesAndEnergy(isCuda, true, groups);
+        kernel.getAs<ApplyMonteCarloBarostatKernel>().saveCoordinates(context);
+        context.getOwner().setPeriodicBoxVectors(box[0]*lengthScale, box[1]*lengthScale, box[2]*lengthScale);
+        kernel.getAs<ApplyMonteCarloBarostatKernel>().scaleCoordinates(context, lengthScale, lengthScale, lengthScale);
+        finalEnergy = context.calcForcesAndEnergy(isCuda, true, groups);
+    }
     double pressure = context.getParameter(MonteCarloBarostat::Pressure())*(AVOGADRO*1e-25);
     double kT = BOLTZ*context.getParameter(MonteCarloBarostat::Temperature());
     double w = finalEnergy-initialEnergy + pressure*deltaVolume - context.getMolecules().size()*kT*log(newVolume/volume);
@@ -96,6 +127,8 @@ void MonteCarloBarostatImpl::updateContextState(ContextImpl& context, bool& forc
         numAccepted++;
         forcesInvalid = true;
     }
+    if (isCuda)
+        context.setBarostatForcesValid(groups);
     numAttempted++;
     if (numAttempted >= 10) {
         if (numAccepted < 0.25*numAttempted) {

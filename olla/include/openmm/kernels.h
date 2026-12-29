@@ -120,6 +120,30 @@ public:
      * energy directly, <i>or</i> add it to an internal buffer so that it will be included here.
      */
     virtual double finishComputation(ContextImpl& context, bool includeForce, bool includeEnergy, int groups, bool& valid) = 0;
+    virtual bool supportsForceEnergyGraph() const {
+        return false;
+    }
+    virtual bool hasValidForceEnergyGraph(int groups) const {
+        return false;
+    }
+    virtual bool hasValidForceEnergyGraph(int groups, bool skipMerge) const {
+        return (!skipMerge && hasValidForceEnergyGraph(groups));
+    }
+    virtual bool beginForceEnergyGraphCapture(int groups) {
+        return false;
+    }
+    virtual bool beginForceEnergyGraphCapture(int groups, bool skipMerge) {
+        return (!skipMerge && beginForceEnergyGraphCapture(groups));
+    }
+    virtual bool endForceEnergyGraphCapture(double hostEnergy) {
+        return false;
+    }
+    virtual bool launchForceEnergyGraphAsync(int slot, double& hostEnergyOut) {
+        return false;
+    }
+    virtual bool finishBarostatForceEnergyAsync(double& initialEnergy, double& finalEnergy, double initialHostEnergy, double finalHostEnergy) {
+        return false;
+    }
 };
 
 /**
@@ -1342,6 +1366,9 @@ public:
      * @param integrator the LangevinMiddleIntegrator this kernel is being used for
      */
     virtual void execute(ContextImpl& context, const LangevinMiddleIntegrator& integrator) = 0;
+    virtual int executeBatch(ContextImpl& context, const LangevinMiddleIntegrator& integrator, int maxSteps) {
+        return 0;
+    }
     /**
      * Compute the kinetic energy.
      * 
@@ -1706,6 +1733,10 @@ public:
      *                   equal the number of components passed to initialize().
      */
     virtual void computeKineticEnergy(ContextImpl& context, std::vector<double>& ke) = 0;
+    virtual bool tryAsyncStep(ContextImpl& context, int groups, double pressure, double kT, int numMolecules,
+            double u1, double u2, double& volumeScale, int& numAttempted, int& numAccepted) {
+        return false;
+    }
 };
 
 /**

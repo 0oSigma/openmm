@@ -109,6 +109,9 @@ public:
      * Distribute forces from virtual sites to the atoms they are based on.
      */
     virtual void distributeForcesFromVirtualSites() = 0;
+    bool hasVirtualSites() const {
+        return numVsiteStages > 0;
+    }
     /**
      * Create a checkpoint recording the current state of the random number generator.
      * 
@@ -135,6 +138,33 @@ public:
      * @param velocities  the shifted velocities are returned in this
      */
     void computeShiftedVelocities(double timeShift, std::vector<Vec3>& velocities);
+    bool canUseFusedLangevinMiddle() const {
+        return canUseFusedLangevin;
+    }
+    int getNumSettleClusters() const {
+        return settleAtoms.isInitialized() ? (int) settleAtoms.getSize() : 0;
+    }
+    int getNumShakeClusters() const {
+        return shakeAtoms.isInitialized() ? (int) shakeAtoms.getSize() : 0;
+    }
+    int getNumUnconstrainedAtoms() const {
+        return unconstrainedAtoms.isInitialized() ? (int) unconstrainedAtoms.getSize() : 0;
+    }
+    ArrayInterface& getSettleAtoms() {
+        return settleAtoms;
+    }
+    ArrayInterface& getSettlePrecomp() {
+        return settlePrecomp;
+    }
+    ArrayInterface& getShakeAtoms() {
+        return shakeAtoms;
+    }
+    ArrayInterface& getShakeParams() {
+        return shakeParams;
+    }
+    ArrayInterface& getUnconstrainedAtoms() {
+        return unconstrainedAtoms;
+    }
 protected:
     virtual void applyConstraintsImpl(bool constrainVelocities, double tol) = 0;
     ComputeContext& context;
@@ -147,8 +177,10 @@ protected:
     ComputeArray posDelta;
     ComputeArray settleAtoms;
     ComputeArray settleParams;
+    ComputeArray settlePrecomp;
     ComputeArray shakeAtoms;
     ComputeArray shakeParams;
+    ComputeArray unconstrainedAtoms;
     ComputeArray random;
     ComputeArray randomSeed;
     ComputeArray stepSize;
@@ -171,8 +203,8 @@ protected:
     ComputeArray vsiteSymmetryAtoms, vsiteSymmetryMatrix, vsiteSymmetryOffset, vsiteSymmetryUseBox;
     ComputeArray vsiteStage;
     ComputeArray kineticEnergy;
-    int randomPos, lastSeed, numVsites, numVsiteStages, keWorkGroupSize;
-    bool hasOverlappingVsites;
+    int randomPos, lastSeed, numVsites, numVsiteStages, keWorkGroupSize, keNumBlocks;
+    bool hasOverlappingVsites, canUseFusedLangevin;
     mm_double2 lastStepSize;
     struct ShakeCluster;
     struct ConstraintOrderer;

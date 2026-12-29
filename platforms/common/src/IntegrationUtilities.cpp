@@ -89,17 +89,19 @@ struct IntegrationUtilities::ConstraintOrderer {
 };
 
 IntegrationUtilities::IntegrationUtilities(ComputeContext& context, const System& system) : context(context),
-        randomPos(0), hasOverlappingVsites(false) {
+        randomPos(0), hasOverlappingVsites(false), canUseFusedLangevin(false) {
     // Create workspace arrays.
 
     lastStepSize = mm_double2(0.0, 0.0);
+    keWorkGroupSize = min(256, context.getMaxThreadBlockSize());
+    keNumBlocks = max(1, min(context.getNumThreadBlocks(), (context.getNumAtoms()+keWorkGroupSize-1)/keWorkGroupSize));
     if (context.getUseDoublePrecision() || context.getUseMixedPrecision()) {
         posDelta.initialize<mm_double4>(context, context.getPaddedNumAtoms(), "posDelta");
         vector<mm_double4> deltas(posDelta.getSize(), mm_double4(0.0, 0.0, 0.0, 0.0));
         posDelta.upload(deltas);
         stepSize.initialize<mm_double2>(context, 1, "stepSize");
         stepSize.upload(&lastStepSize);
-        kineticEnergy.initialize<double>(context, 1, "kineticEnergy");
+        kineticEnergy.initialize<double>(context, keNumBlocks, "kineticEnergy");
     }
     else {
         posDelta.initialize<mm_float4>(context, context.getPaddedNumAtoms(), "posDelta");
@@ -108,11 +110,8 @@ IntegrationUtilities::IntegrationUtilities(ComputeContext& context, const System
         stepSize.initialize<mm_float2>(context, 1, "stepSize");
         mm_float2 lastStepSizeFloat = mm_float2(0.0f, 0.0f);
         stepSize.upload(&lastStepSizeFloat);
-        kineticEnergy.initialize<float>(context, 1, "kineticEnergy");
+        kineticEnergy.initialize<float>(context, keNumBlocks, "kineticEnergy");
     }
-    keWorkGroupSize = context.getMaxThreadBlockSize();
-    if (keWorkGroupSize > 512)
-        keWorkGroupSize = 512;
 
     // Record the set of constraints and how many constraints each atom is involved in.
 
@@ -166,9 +165,16 @@ IntegrationUtilities::IntegrationUtilities(ComputeContext& context, const System
     // Record the SETTLE clusters.
 
     vector<bool> isShakeAtom(numAtoms, false);
+    bool allSettleValidForFused = true;
     if (settleClusters.size() > 0) {
         vector<mm_int4> atoms;
         vector<mm_float2> params;
+        struct SettleKey {
+            double m0, m1, m2;
+            float dOH, dHH;
+        };
+        vector<SettleKey> settleTypes;
+        vector<mm_double4> precompVec;
         for (int i = 0; i < (int) settleClusters.size(); i++) {
             int atom1 = settleClusters[i];
             int atom2 = settleConstraints[atom1].begin()->first;
@@ -176,23 +182,61 @@ IntegrationUtilities::IntegrationUtilities(ComputeContext& context, const System
             float dist12 = settleConstraints[atom1].find(atom2)->second;
             float dist13 = settleConstraints[atom1].find(atom3)->second;
             float dist23 = settleConstraints[atom2].find(atom3)->second;
+            int a0, a1, a2;
+            float dOH, dHH;
             if (dist12 == dist13) {
-                // atom1 is the central atom
-                atoms.push_back(mm_int4(atom1, atom2, atom3, 0));
-                params.push_back(mm_float2(dist12, dist23));
+                a0 = atom1; a1 = atom2; a2 = atom3;
+                dOH = dist12; dHH = dist23;
             }
             else if (dist12 == dist23) {
-                // atom2 is the central atom
-                atoms.push_back(mm_int4(atom2, atom1, atom3, 0));
-                params.push_back(mm_float2(dist12, dist13));
+                a0 = atom2; a1 = atom1; a2 = atom3;
+                dOH = dist12; dHH = dist13;
             }
             else if (dist13 == dist23) {
-                // atom3 is the central atom
-                atoms.push_back(mm_int4(atom3, atom1, atom2, 0));
-                params.push_back(mm_float2(dist13, dist12));
+                a0 = atom3; a1 = atom1; a2 = atom2;
+                dOH = dist13; dHH = dist12;
             }
             else
                 continue; // We can't handle this with SETTLE
+            double m0 = system.getParticleMass(a0);
+            double m1 = system.getParticleMass(a1);
+            double m2 = system.getParticleMass(a2);
+            int typeIdx = -1;
+            for (int t = 0; t < (int) settleTypes.size(); t++) {
+                if (settleTypes[t].m0 == m0 && settleTypes[t].m1 == m1 && settleTypes[t].m2 == m2 &&
+                    settleTypes[t].dOH == dOH && settleTypes[t].dHH == dHH) {
+                    typeIdx = t;
+                    break;
+                }
+            }
+            if (typeIdx == -1) {
+                typeIdx = (int) settleTypes.size();
+                settleTypes.push_back({m0, m1, m2, dOH, dHH});
+                double rc = 0.5 * (double) dHH;
+                double dOH2 = (double) dOH * (double) dOH;
+                double dHH2 = (double) dHH * (double) dHH;
+                if (m0 <= 0.0 || m1 <= 0.0 || m2 <= 0.0 || dOH2 <= rc*rc || rc <= 0.0) {
+                    allSettleValidForFused = false;
+                    precompVec.push_back(mm_double4(0, 0, 0, 0));
+                    precompVec.push_back(mm_double4(0, 0, 0, 0));
+                    precompVec.push_back(mm_double4(0, 0, 0, 0));
+                }
+                else {
+                    double mSum = m0 + m1 + m2;
+                    double invTotalMass = 1.0 / mSum;
+                    double rbFull = sqrt(dOH2 - rc*rc);
+                    double ra = rbFull * (m1 + m2) * invTotalMass;
+                    double rb = rbFull - ra;
+                    double invRa = 1.0 / ra;
+                    double inv2Rc = 1.0 / (2.0 * rc);
+                    double mABCinv = 1.0 / (m0 * m1 * m2);
+                    precompVec.push_back(mm_double4(m0, m1, m2, invTotalMass));
+                    precompVec.push_back(mm_double4(ra, rb, rc, invRa));
+                    precompVec.push_back(mm_double4(inv2Rc, dHH2, mABCinv, mSum));
+                }
+            }
+            atoms.push_back(mm_int4(a0, a1, a2, typeIdx));
+            params.push_back(mm_float2(dOH, dHH));
             isShakeAtom[atom1] = true;
             isShakeAtom[atom2] = true;
             isShakeAtom[atom3] = true;
@@ -200,8 +244,11 @@ IntegrationUtilities::IntegrationUtilities(ComputeContext& context, const System
         if (atoms.size() > 0) {
             settleAtoms.initialize<mm_int4>(context, atoms.size(), "settleAtoms");
             settleParams.initialize<mm_float2>(context, params.size(), "settleParams");
+            int precompElemSize = (context.getUseDoublePrecision() || context.getUseMixedPrecision() ? sizeof(double) : sizeof(float));
+            settlePrecomp.initialize(context, precompVec.size(), 4*precompElemSize, "settlePrecomp");
             settleAtoms.upload(atoms);
             settleParams.upload(params);
+            settlePrecomp.upload(precompVec, true);
         }
     }
 
@@ -420,6 +467,22 @@ IntegrationUtilities::IntegrationUtilities(ComputeContext& context, const System
         ccmaAtomConstraints.upload(atomConstraintsVec);
         ccmaNumAtomConstraints.upload(numAtomConstraintsVec);
         ccmaConstraintMatrixColumn.upload(constraintMatrixColumnVec);
+    }
+
+    // Record atoms that are not involved in any constraint (for fused integration).
+
+    canUseFusedLangevin = (numCCMA == 0 && allSettleValidForFused);
+    if (canUseFusedLangevin) {
+        vector<int> unconstrainedVec;
+        unconstrainedVec.reserve(numAtoms);
+        for (int i = 0; i < numAtoms; i++) {
+            if (!isShakeAtom[i])
+                unconstrainedVec.push_back(i);
+        }
+        if (unconstrainedVec.size() > 0) {
+            unconstrainedAtoms.initialize<int>(context, unconstrainedVec.size(), "unconstrainedAtoms");
+            unconstrainedAtoms.upload(unconstrainedVec);
+        }
     }
     
     // Build the list of virtual sites.
@@ -947,6 +1010,8 @@ double IntegrationUtilities::computeKineticEnergy(double timeShift) {
     ContextSelector selector(context);
     int numParticles = context.getNumAtoms();
     if (timeShift != 0) {
+        if (context.hasFastForce())
+            context.mergeFastAndPmeForce();
         // Copy the velocities into the posDelta array while we temporarily modify them.
 
         context.getVelm().copyTo(posDelta);
@@ -954,7 +1019,7 @@ double IntegrationUtilities::computeKineticEnergy(double timeShift) {
         // Apply the time shift.
 
         timeShiftKernel->setArg(0, context.getVelm());
-        timeShiftKernel->setArg(1, context.getLongForceBuffer());
+        timeShiftKernel->setArg(1, context.getRawLongForceBuffer());
         if (context.getUseDoublePrecision())
             timeShiftKernel->setArg(2, timeShift);
         else
@@ -965,20 +1030,26 @@ double IntegrationUtilities::computeKineticEnergy(double timeShift) {
     
     // Compute the kinetic energy.
     
-    kineticEnergyKernel->execute(keWorkGroupSize, keWorkGroupSize);
+    kineticEnergyKernel->execute(keNumBlocks*keWorkGroupSize, keWorkGroupSize);
     
     // Restore the velocities.
     
     if (timeShift != 0)
         posDelta.copyTo(context.getVelm());
     if (context.getUseDoublePrecision() || context.getUseMixedPrecision()) {
-        double energy;
-        kineticEnergy.download(&energy);
+        vector<double> energies(keNumBlocks);
+        kineticEnergy.download(energies);
+        double energy = 0.0;
+        for (double e : energies)
+            energy += e;
         return energy;
     }
     else {
-        float energy;
-        kineticEnergy.download(&energy);
+        vector<float> energies(keNumBlocks);
+        kineticEnergy.download(energies);
+        double energy = 0.0;
+        for (float e : energies)
+            energy += e;
         return energy;
     }
 }
@@ -987,6 +1058,8 @@ void IntegrationUtilities::computeShiftedVelocities(double timeShift, vector<Vec
     ContextSelector selector(context);
     int numParticles = context.getNumAtoms();
     if (timeShift != 0) {
+        if (context.hasFastForce())
+            context.mergeFastAndPmeForce();
         // Copy the velocities into the posDelta array while we temporarily modify them.
 
         context.getVelm().copyTo(posDelta);
@@ -994,7 +1067,7 @@ void IntegrationUtilities::computeShiftedVelocities(double timeShift, vector<Vec
         // Apply the time shift.
 
         timeShiftKernel->setArg(0, context.getVelm());
-        timeShiftKernel->setArg(1, context.getLongForceBuffer());
+        timeShiftKernel->setArg(1, context.getRawLongForceBuffer());
         if (context.getUseDoublePrecision())
             timeShiftKernel->setArg(2, timeShift);
         else

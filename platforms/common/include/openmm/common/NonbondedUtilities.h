@@ -74,6 +74,8 @@ public:
     virtual void addInteraction(bool usesCutoff, bool usesPeriodic, bool usesExclusions, double cutoffDistance,
                                 const std::vector<std::vector<int> >& exclusionList, const std::string& kernel,
                                 int forceGroup, bool useNeighborList=true, bool supportsPairList=false) = 0;
+    virtual void setEwaldForceTable(double alpha, double cutoff, double one4piEps0) {
+    }
     /**
      * Add a per-atom parameter that the default interaction kernel may depend on.
      */

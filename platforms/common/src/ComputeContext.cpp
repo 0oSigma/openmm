@@ -43,7 +43,9 @@ const int ComputeContext::ThreadBlockSize = 64;
 const int ComputeContext::TileSize = 32;
 
 ComputeContext::ComputeContext(const System& system) : system(system), time(0.0), stepCount(0), computeForceCount(0), stepsSinceReorder(99999),
-        forceNextReorder(false), atomsWereReordered(false), forcesValid(false), hasInitializedGlobals(false) {
+        forceNextReorder(false), atomsWereReordered(false), forcesValid(false), hasInitializedGlobals(false),
+        hostAtomIndexDirty(false), hostPosCellOffsetsDirty(false), devicePosCellOffsetsDirty(true),
+        pmeStepsToSortPtr(NULL), forceNextStepNoGraph(false) {
     workThread = new WorkThread();
 }
 
@@ -68,6 +70,7 @@ void ComputeContext::addForce(ComputeForceInfo* force) {
 
 void ComputeContext::setAtomIndex(std::vector<int>& index){
     atomIndex = index;
+    hostAtomIndexDirty = false;
     getAtomIndexArray().upload(atomIndex);
     for (auto listener : reorderListeners)
         listener->execute();
@@ -135,6 +138,8 @@ string ComputeContext::intToString(int value) const {
 }
 
 void ComputeContext::computeReciprocalBoxVectors(mm_double4 recipBoxVectors[3]) {
+    if (isCapturingAnyGraph())
+        markStepGraphBoxDependent();
     Vec3 boxVectors[3];
     getPeriodicBoxVectors(boxVectors[0], boxVectors[1], boxVectors[2]);
     double determinant = boxVectors[0][0]*boxVectors[1][1]*boxVectors[2][2];
@@ -366,6 +371,7 @@ void ComputeContext::findMoleculeGroups() {
         for (int j = 0; j < (int) atoms.size(); j++)
             moleculeGroups[i].atoms[j] = atoms[j]-atoms[0];
     }
+    onMoleculeGroupsUpdated();
 }
 
 void ComputeContext::invalidateMolecules() {
@@ -431,7 +437,12 @@ bool ComputeContext::invalidateMolecules(ComputeForceInfo* force, bool checkAtom
 }
 
 void ComputeContext::resetAtomOrder() {
+    markAtomOrderChanged();
     ContextSelector selector(*this);
+    if (hostAtomIndexDirty)
+        syncAtomIndexToHost();
+    if (hostPosCellOffsetsDirty)
+        syncPosCellOffsetsToHost();
     vector<mm_int4> newCellOffsets(numAtoms);
     if (getUseDoublePrecision()) {
         vector<mm_double4> oldPosq(paddedNumAtoms);
@@ -490,6 +501,9 @@ void ComputeContext::resetAtomOrder() {
         atomIndex[i] = i;
         posCellOffsets[i] = newCellOffsets[i];
     }
+    hostAtomIndexDirty = false;
+    hostPosCellOffsetsDirty = false;
+    devicePosCellOffsetsDirty = true;
     getAtomIndexArray().upload(atomIndex);
     for (auto listener : reorderListeners)
         listener->execute();
@@ -497,6 +511,8 @@ void ComputeContext::resetAtomOrder() {
 }
 
 void ComputeContext::validateAtomOrder() {
+    if (hostAtomIndexDirty)
+        syncAtomIndexToHost();
     for (auto& mol : moleculeGroups) {
         for (int atom : mol.atoms) {
             set<int> identical;
@@ -525,12 +541,22 @@ void ComputeContext::reorderAtoms() {
     forceNextReorder = false;
     atomsWereReordered = true;
     stepsSinceReorder = 0;
+    markAtomOrderChanged();
+    if (reorderListeners.empty() && getNonbondedUtilities().getUsePeriodic() && tryGpuReorderAtoms())
+        return;
+    if (hostAtomIndexDirty)
+        syncAtomIndexToHost();
+    if (hostPosCellOffsetsDirty)
+        syncPosCellOffsetsToHost();
     if (getUseDoublePrecision())
         reorderAtomsImpl<double, mm_double4, double, mm_double4>();
     else if (getUseMixedPrecision())
         reorderAtomsImpl<float, mm_float4, double, mm_double4>();
     else
         reorderAtomsImpl<float, mm_float4, float, mm_float4>();
+    hostAtomIndexDirty = false;
+    hostPosCellOffsetsDirty = false;
+    devicePosCellOffsetsDirty = true;
 }
 
 template <class Real, class Real4, class Mixed, class Mixed4>
@@ -756,8 +782,10 @@ void ComputeContext::updateGlobalParamValues() {
             changed = true;
         }
     }
-    if (changed)
+    if (changed) {
         getGlobalParamValues().upload(lastGlobalParamValues, true);
+        invalidateStepGraph();
+    }
 }
 
 struct ComputeContext::WorkThread::ThreadData {

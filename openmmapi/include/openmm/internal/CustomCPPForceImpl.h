@@ -108,6 +108,9 @@ public:
     void updateParametersInContext(ContextImpl& context) {
     }
     double calcForcesAndEnergy(ContextImpl& context, bool includeForces, bool includeEnergy, int groups);
+    int getGraphBatchSteps() const {
+        return 0;
+    }
     std::vector<std::string> getKernelNames();
 private:
     Kernel kernel;

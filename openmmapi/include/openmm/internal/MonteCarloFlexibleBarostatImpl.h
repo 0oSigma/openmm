@@ -49,6 +49,9 @@ public:
         return owner;
     }
     void updateContextState(ContextImpl& context, bool& forcesInvalid);
+    int getGraphBatchSteps() const {
+        return 0;
+    }
     double calcForcesAndEnergy(ContextImpl& context, bool includeForces, bool includeEnergy, int groups) {
         // This force doesn't apply forces to particles.
         return 0.0;

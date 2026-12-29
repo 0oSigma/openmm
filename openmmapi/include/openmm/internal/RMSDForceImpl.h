@@ -55,6 +55,9 @@ public:
         // This force field doesn't update the state directly.
     }
     double calcForcesAndEnergy(ContextImpl& context, bool includeForces, bool includeEnergy, int groups);
+    int getGraphBatchSteps() const {
+        return 0;
+    }
     std::map<std::string, double> getDefaultParameters() {
         return std::map<std::string, double>(); // This force doesn't define any parameters.
     }

@@ -55,6 +55,23 @@ void CudaKernel::execute(int threads, int blockSize) {
         else
             argPointers[i] = &primitiveArgs[i];
     }
+    if (name.rfind("pmeFftXY", 0) == 0 && numArgs > 0 && arrayArgs[0] == NULL) {
+        int smemBytes = 0;
+        memcpy(&smemBytes, &primitiveArgs[0], sizeof(int));
+        if (smemBytes > 0) {
+            if (smemBytes > 32 * 1024) {
+                int curMax = 0;
+                CUresult queryRes = cuFuncGetAttribute(&curMax, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, kernel);
+                if (queryRes != CUDA_SUCCESS || curMax < smemBytes) {
+                    CUresult attrRes = cuFuncSetAttribute(kernel, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, smemBytes);
+                    if (attrRes != CUDA_SUCCESS)
+                        throw OpenMMException("Error setting dynamic shared memory size for "+name+": "+context.getErrorString(attrRes));
+                }
+            }
+            context.executeKernel(kernel, argPointers.data(), threads, blockSize, (unsigned int) smemBytes);
+            return;
+        }
+    }
     context.executeKernel(kernel, argPointers.data(), threads, blockSize);
 }
 

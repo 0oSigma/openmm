@@ -77,6 +77,14 @@ public:
      *                       positions or parameters), the method should set this to true.
      */
     virtual void updateContextState(ContextImpl& context, bool& forcesInvalid);
+    virtual int getGraphBatchSteps() const {
+        return 1000000;
+    }
+    virtual bool isGraphUpdateState() const {
+        return false;
+    }
+    virtual void advanceGraphBatchSteps(int steps) {
+    }
     /**
      * @deprecated This version exists for backward compatibility.  Subclasses should implement the other version instead.
      */
